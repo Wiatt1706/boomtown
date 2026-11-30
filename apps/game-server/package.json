@@ -1,0 +1,25 @@
+{
+  "name": "@boomtown/game-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "test": "tsx --test src/room.test.ts src/protocol.test.ts src/actor-manager.test.ts src/server.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@boomtown/shared": "workspace:*",
+    "@boomtown/world": "workspace:*",
+    "@geckos.io/server": "^3.1.0",
+    "ws": "^8.18.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "@types/ws": "^8.5.13",
+    "tsx": "^4.19.2",
+    "typescript": "~5.9.3"
+  }
+}

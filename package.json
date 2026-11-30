@@ -1,0 +1,23 @@
+{
+  "name": "boomtown",
+  "version": "0.1.0",
+  "private": true,
+  "description": "怪兽小镇大作战 — 9V1 非对称卡通小镇射击",
+  "packageManager": "pnpm@11.9.0",
+  "engines": {
+    "node": ">=24 <25"
+  },
+  "scripts": {
+    "dev:web": "pnpm --filter @boomtown/web dev",
+    "dev:server": "pnpm --filter @boomtown/game-server dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @boomtown/game-server test",
+    "verify": "pnpm typecheck && pnpm test",
+    "verify:full": "pnpm verify && pnpm build"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "~5.9.3"
+  }
+}

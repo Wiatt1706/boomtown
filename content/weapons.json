@@ -1,0 +1,13 @@
+{
+  "v": 1,
+  "note": "武器表 — 与文档 §8.2 对齐。damage 为单发；rpm 为每分钟射速；pool 为弹药口径池。",
+  "weapons": [
+    { "id": "pistol",   "name": "小手枪",   "kind": "hitscan",    "damage": 34,  "rpm": 300, "magSize": 12,  "reserve": null, "pool": "light",   "pellets": 1, "reloadMs": 1100, "switchMs": 300, "moveSpeedPenalty": 0.0,  "desc": "初始武器，无限备弹" },
+    { "id": "smg",      "name": "冲锋枪",   "kind": "hitscan",    "damage": 22,  "rpm": 800, "magSize": 32,  "reserve": 192,  "pool": "light",   "pellets": 1, "reloadMs": 1600, "switchMs": 350, "moveSpeedPenalty": 0.0,  "desc": "近中距离主力" },
+    { "id": "rifle",    "name": "战斗步枪", "kind": "hitscan",    "damage": 30,  "rpm": 600, "magSize": 30,  "reserve": 180,  "pool": "heavy",   "pellets": 1, "reloadMs": 1800, "switchMs": 400, "moveSpeedPenalty": 0.0,  "desc": "全能" },
+    { "id": "shotgun",  "name": "霰弹枪",   "kind": "hitscan",    "damage": 12,  "rpm": 75,  "magSize": 6,   "reserve": 48,   "pool": "heavy",   "pellets": 9, "reloadMs": 2200, "switchMs": 500, "moveSpeedPenalty": 0.05, "desc": "室内/破门，9 弹丸" },
+    { "id": "sniper",   "name": "狙击枪",   "kind": "hitscan",    "damage": 300, "rpm": 50,  "magSize": 5,   "reserve": 30,   "pool": "special", "pellets": 1, "reloadMs": 2400, "switchMs": 600, "moveSpeedPenalty": 0.1,  "desc": "弱点/远程" },
+    { "id": "gatling",  "name": "加特林",   "kind": "hitscan",    "damage": 25,  "rpm": 900, "magSize": 150, "reserve": 300,  "pool": "heavy",   "pellets": 1, "reloadMs": 3000, "switchMs": 700, "moveSpeedPenalty": 0.35, "desc": "站桩压制，预热 0.6s" },
+    { "id": "rocket",   "name": "火箭筒",   "kind": "projectile", "damage": 400, "rpm": 40,  "magSize": 1,   "reserve": 8,    "pool": "special", "pellets": 1, "reloadMs": 2800, "switchMs": 750, "moveSpeedPenalty": 0.1,  "desc": "清群/破部位，溅射半径 4m" }
+  ]
+}

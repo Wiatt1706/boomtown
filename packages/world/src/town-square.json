@@ -1,0 +1,68 @@
+{
+  "v": 2,
+  "meta": { "name": "样例：中央广场（阶段一 MVP 地图）" },
+  "world": {
+    "v": 2,
+    "meta": { "name": "中央广场" },
+    "area": { "width": 80, "depth": 80 },
+    "terrain": { "kind": "flat", "baseColor": "#e8d9a8", "accentColor": "#a8b783" },
+    "buildings": [
+      {
+        "id": "b_bakery",
+        "footprint": { "points": [[-34, -10], [-20, -10], [-20, 6], [-34, 6]] },
+        "levels": 2,
+        "floorHeight": 3.2,
+        "style": "shop",
+        "polyfork": { "kit": "town-commercial", "seed": 11, "knobs": { "awning": true, "sign": "bakery" } }
+      },
+      {
+        "id": "b_house",
+        "footprint": { "points": [[22, 8], [34, 8], [34, 22], [22, 22]] },
+        "levels": 2,
+        "floorHeight": 3.0,
+        "style": "residential",
+        "polyfork": { "kit": "town-residential", "seed": 23, "knobs": { "externalLadder": true, "flowerBox": true } }
+      }
+    ],
+    "props": [
+      { "kind": "fountain", "position": { "x": 0, "y": 0, "z": 0 }, "scale": 1.0 },
+      { "kind": "bench",    "position": { "x": 6, "y": 0, "z": -6 }, "scale": 1.0 },
+      { "kind": "crate",    "position": { "x": -8, "y": 0, "z": -4 }, "scale": 1.0 }
+    ],
+    "environment": { "seed": 7, "timeOfDay": "dusk" }
+  },
+  "gameLayer": {
+    "spawnpoints": [
+      { "id": "guard1", "position": { "x": 0, "y": 0, "z": 24 }, "floor": 0, "role": "guard" },
+      { "id": "guard2", "position": { "x": -14, "y": 0, "z": 22 }, "floor": 0, "role": "guard" },
+      { "id": "guard3", "position": { "x": 14, "y": 0, "z": 22 }, "floor": 0, "role": "guard" },
+      { "id": "boss1",  "position": { "x": 0, "y": 0, "z": -22 }, "floor": 0, "role": "boss" }
+    ],
+    "bossNest": { "id": "nest", "position": { "x": 0, "y": 0, "z": -22 }, "floor": 0 },
+    "spawners": [
+      { "id": "s1", "kind": "trashling", "position": { "x": -28, "y": 0, "z": -18 }, "floor": 0, "count": 3, "interval": 6 },
+      { "id": "s2", "kind": "trashling", "position": { "x": 28, "y": 0, "z": -18 }, "floor": 0, "count": 3, "interval": 6 }
+    ],
+    "ammoCrates": [
+      { "id": "a1", "position": { "x": -12, "y": 0, "z": 8 }, "pool": "light", "respawn": 40 },
+      { "id": "a2", "position": { "x": 12, "y": 0, "z": 8 }, "pool": "heavy", "respawn": 40 },
+      { "id": "a3", "position": { "x": 0, "y": 0, "z": -8 }, "pool": "special", "respawn": 55 }
+    ],
+    "weaponRacks": [
+      { "id": "w1", "position": { "x": 6, "y": 0, "z": 2 }, "weapon": "shotgun", "respawn": 75 },
+      { "id": "w2", "position": { "x": -6, "y": 0, "z": 2 }, "weapon": "rifle", "respawn": 75 }
+    ],
+    "climbPoints": [
+      { "id": "c1", "kind": "crate_stack", "position": { "x": -8, "y": 0, "z": -4 }, "to": "roof_b_house" },
+      { "id": "c2", "kind": "awning", "position": { "x": -27, "y": 0, "z": -2 }, "to": "roof_b_bakery" }
+    ],
+    "doorLocks": [
+      { "doorId": "d_bakery_front", "default": "open" }
+    ],
+    "breakables": [
+      { "id": "bx1", "kind": "crate", "position": { "x": -8, "y": 0, "z": -4 }, "hp": 1 }
+    ],
+    "bossArena": { "center": { "x": 0, "z": 0 }, "radius": 18 },
+    "variantSeed": 42
+  }
+}

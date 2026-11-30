@@ -1,0 +1,56 @@
+{
+  "v": 1,
+  "note": "Boss 配置 — 与文档 §2.4 / §7 对齐。baseHp 为 9 人基准，随守卫人数按 §2.4 缩放。",
+  "boss": {
+    "id": "godzilla",
+    "name": "卡通哥斯拉",
+    "baseHp": 1200000,
+    "moveSpeed": 4.2,
+    "scale": 5.5,
+    "phases": [
+      { "name": "P1", "hpAbove": 0.6, "mobSummon": false, "skillCooldownMult": 1.0, "moveSpeedMult": 1.0 },
+      { "name": "P2", "hpAbove": 0.3, "mobSummon": true,  "skillCooldownMult": 0.85, "moveSpeedMult": 1.0 },
+      { "name": "P3", "hpAbove": 0.0, "mobSummon": true,  "skillCooldownMult": 0.7,  "moveSpeedMult": 1.08, "damageMult": 0.85 }
+    ],
+    "regen": { "pctPerSec": 0.0005, "graceMs": 8000 },
+    "shield": { "maxStacks": 3, "rechargeMs": 20000 },
+    "skills": [
+      {
+        "id": "stomp",
+        "name": "践踏范围",
+        "cooldownMs": 9000,
+        "windupMs": 900,
+        "radius": 8,
+        "centerDamage": 80,
+        "edgeDamage": 25,
+        "knockback": 12,
+        "desc": "抬脚重踩，圆形冲击波，中心高伤边缘击退"
+      },
+      {
+        "id": "breath",
+        "name": "哥斯拉喷射",
+        "cooldownMs": 16000,
+        "windupMs": 2000,
+        "range": 45,
+        "damagePerSec": 240,
+        "burn": { "durationMs": 3000, "dps": 30 },
+        "desc": "蓄力射线，地面预警，蓄力越久越精准"
+      },
+      {
+        "id": "missiles",
+        "name": "追踪溅射导弹",
+        "cooldownMs": 14000,
+        "count": 4,
+        "splashRadius": 3,
+        "directDamage": 60,
+        "interceptable": true,
+        "desc": "3-5 枚弧线追踪，可被射击拦截/诱导撞墙"
+      }
+    ],
+    "weakpoints": [
+      { "id": "head",      "damageMult": 2.2 },
+      { "id": "back_core", "damageMult": 3.0, "stunContribution": 1.0 }
+    ],
+    "stun": { "threshold": 1200, "durationMs": 6000 }
+  }
+}
