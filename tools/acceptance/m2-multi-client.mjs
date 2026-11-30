@@ -221,7 +221,7 @@ try {
         ? states
         : null;
     },
-    60000,
+    120000,
     "three clients in FIGHTING",
   );
 
@@ -268,7 +268,7 @@ try {
   let phaseTwo = null;
   const fightStartedAt = Date.now();
   let lastReloadAt = 0;
-  while (Date.now() - fightStartedAt < 150000) {
+  while (Date.now() - fightStartedAt < 420000) {
     await sleep(600);
     if (Date.now() - lastReloadAt > 900) {
       await key(shooterPage, "keyDown", "KeyR", "r", 82);
