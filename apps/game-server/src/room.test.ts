@@ -282,3 +282,16 @@ test("没有合格候选时开启新的完整准备期恢复，不会永久卡�
   assert.equal(room.getSnapshot().round, 2);
   assert.equal(room.getSnapshot().bossId, "new-player");
 });
+
+test("回合结算记录存活时长、击倒与技能命中", () => {
+  const room = createFirstFight();
+  room.drainEvents();
+
+  room.killGuard("b", 12_000);
+  room.recordSkillHits(1);
+  assert.equal(room.defeatBoss(13_000), true);
+
+  const ended = room.drainEvents().filter((event) => event.type === "round_ended");
+  assert.equal(ended.length, 1);
+  assert.deepEqual(ended[0].stats, { survivalMs: 3_000, kills: 1, skillHits: 1 });
+});

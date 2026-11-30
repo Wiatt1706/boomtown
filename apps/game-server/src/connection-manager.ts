@@ -148,10 +148,27 @@ export class Dispatcher {
         this.actors.applyInput(connection.playerId, event, nowMs);
         break;
       case "select_weapon":
-      case "skill":
-      case "interact":
-        // 权威战斗在移动切片之后接入。
+        if (!this.actors.selectWeapon(connection.playerId, event.weapon, nowMs)) {
+          replies.push(this.error("forbidden", "weapon unavailable"));
+        }
         break;
+      case "skill": {
+        const started = this.actors.applySkill(
+          connection.playerId,
+          event,
+          this.room.getSnapshot(),
+          nowMs,
+        );
+        if (started) broadcast.push(started);
+        else replies.push(this.error("forbidden", "skill unavailable"));
+        break;
+      }
+      case "interact": {
+        broadcast.push(
+          this.actors.handleInteract(connection.playerId, event, nowMs),
+        );
+        break;
+      }
       case "ping":
         replies.push({
           type: "pong",

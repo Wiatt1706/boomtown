@@ -1,10 +1,11 @@
 "use client";
 
 import { Canvas, useFrame } from "@react-three/fiber";
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
-import type { ActorSnapshot, RoomSnapshot } from "@boomtown/shared";
+import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
+import type { LookState } from "./game-network";
 
 const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
   const xs = building.footprint.points.map(([x]) => x);
@@ -24,18 +25,54 @@ const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
   };
 });
 
+const CAMERA_DISTANCE = 8.5;
+const CAMERA_HEIGHT = 2.6;
+
+interface LookRef {
+  current: LookState;
+}
+
+export interface ShotTracerState {
+  id: number;
+  from: Vec3;
+  to: Vec3;
+  /** 客户端接收时间（performance.now），仅用于过期清理 */
+  receivedAt: number;
+}
+
+export interface StompWarningState {
+  id: number;
+  startedAt: number;
+  durationMs: number;
+}
+
 interface GameSceneProps {
   actors: ActorSnapshot[];
   room: RoomSnapshot | null;
   localPlayerId: string;
+  look: LookRef;
+  shots: ShotTracerState[];
+  stomp: StompWarningState | null;
 }
 
-export function GameScene({ actors, room, localPlayerId }: GameSceneProps) {
+export function GameScene({
+  actors,
+  room,
+  localPlayerId,
+  look,
+  shots,
+  stomp,
+}: GameSceneProps) {
+  const localActor = actors.find((actor) => actor.playerId === localPlayerId);
+  const bossActor = room?.bossId
+    ? actors.find((actor) => actor.playerId === room.bossId)
+    : undefined;
+
   return (
     <div className="game-scene" aria-label="小镇三维游戏场景">
       <Canvas
         dpr={[1, 1.5]}
-        camera={{ position: [0, 72, 58], fov: 45, near: 0.1, far: 250 }}
+        camera={{ position: [0, 72, 58], fov: 55, near: 0.1, far: 250 }}
         onCreated={({ camera }) => camera.lookAt(0, 0, 0)}
         shadows
       >
@@ -49,6 +86,7 @@ export function GameScene({ actors, room, localPlayerId }: GameSceneProps) {
           color="#fff0cf"
           shadow-mapSize={[1024, 1024]}
         />
+        <CameraRig actor={localActor} look={look} />
         <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
           <planeGeometry args={[TOWN_SQUARE.world.area.width, TOWN_SQUARE.world.area.depth]} />
           <meshStandardMaterial color={TOWN_SQUARE.world.terrain.baseColor} roughness={0.9} />
@@ -85,11 +123,113 @@ export function GameScene({ actors, room, localPlayerId }: GameSceneProps) {
               role={player?.role ?? "guard"}
               isLocal={actor.playerId === localPlayerId}
               connected={player?.connection === "connected"}
+              look={look}
             />
           );
         })}
+        {shots.map((shot) => (
+          <ShotTracer key={shot.id} from={shot.from} to={shot.to} />
+        ))}
+        {stomp && bossActor && (
+          <StompWarning
+            key={stomp.id}
+            position={bossActor.position}
+            startedAt={stomp.startedAt}
+            durationMs={stomp.durationMs}
+          />
+        )}
       </Canvas>
     </div>
+  );
+}
+
+function CameraRig({
+  actor,
+  look,
+}: {
+  actor: ActorSnapshot | undefined;
+  look: LookRef;
+}) {
+  const focus = useMemo(() => new THREE.Vector3(), []);
+  const forward = useMemo(() => new THREE.Vector3(), []);
+  const desired = useMemo(() => new THREE.Vector3(), []);
+  const initialized = useRef(false);
+
+  useFrame(({ camera }, delta) => {
+    if (!actor) return;
+    const { yaw, pitch } = look.current;
+    forward.set(
+      -Math.sin(yaw) * Math.cos(pitch),
+      Math.sin(pitch),
+      -Math.cos(yaw) * Math.cos(pitch),
+    );
+    focus.set(actor.position.x, actor.position.y + 1.9, actor.position.z);
+    desired.set(
+      focus.x + Math.sin(yaw) * CAMERA_DISTANCE,
+      focus.y + CAMERA_HEIGHT,
+      focus.z + Math.cos(yaw) * CAMERA_DISTANCE,
+    );
+    if (initialized.current) {
+      camera.position.lerp(desired, 1 - Math.exp(-12 * delta));
+    } else {
+      camera.position.copy(desired);
+      initialized.current = true;
+    }
+    focus.addScaledVector(forward, 10);
+    camera.lookAt(focus);
+  });
+
+  return null;
+}
+
+function ShotTracer({ from, to }: { from: Vec3; to: Vec3 }) {
+  const object = useMemo(() => {
+    const geometry = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(from.x, from.y, from.z),
+      new THREE.Vector3(to.x, to.y, to.z),
+    ]);
+    const material = new THREE.LineBasicMaterial({
+      color: "#ffe28a",
+      transparent: true,
+      opacity: 0.9,
+    });
+    return new THREE.Line(geometry, material);
+  }, [from, to]);
+
+  useEffect(
+    () => () => {
+      object.geometry.dispose();
+      (object.material as THREE.Material).dispose();
+    },
+    [object],
+  );
+
+  return <primitive object={object} />;
+}
+
+function StompWarning({
+  position,
+  startedAt,
+  durationMs,
+}: {
+  position: Vec3;
+  startedAt: number;
+  durationMs: number;
+}) {
+  const mesh = useRef<THREE.Mesh>(null);
+
+  useFrame(() => {
+    if (!mesh.current) return;
+    const progress = durationMs <= 0 ? 1 : (performance.now() - startedAt) / durationMs;
+    const scale = 1.2 + Math.min(1, Math.max(0, progress)) * 6.8;
+    mesh.current.scale.setScalar(scale);
+  });
+
+  return (
+    <mesh ref={mesh} position={[position.x, 0.08, position.z]} rotation={[-Math.PI / 2, 0, 0]}>
+      <ringGeometry args={[0.92, 1, 64]} />
+      <meshBasicMaterial color="#ff7b5f" transparent opacity={0.8} side={THREE.DoubleSide} />
+    </mesh>
   );
 }
 
@@ -98,11 +238,13 @@ function ActorMesh({
   role,
   isLocal,
   connected,
+  look,
 }: {
   actor: ActorSnapshot;
   role: "boss" | "guard" | "spectator";
   isLocal: boolean;
   connected: boolean;
+  look: LookRef;
 }) {
   const group = useRef<THREE.Group>(null);
   const target = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
@@ -119,7 +261,7 @@ function ActorMesh({
     } else {
       group.current.position.lerp(target.current, 1 - Math.exp(-14 * delta));
     }
-    group.current.rotation.y = actor.yaw;
+    group.current.rotation.y = isLocal ? look.current.yaw : actor.yaw;
   });
 
   const isBoss = role === "boss";

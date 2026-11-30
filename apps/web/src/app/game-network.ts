@@ -2,25 +2,76 @@
 
 import geckos from "@geckos.io/client";
 import type { ClientChannel } from "@geckos.io/client";
-import { INPUT_BUTTON, PROTOCOL, PROTOCOL_VERSION, ServerEventSchema } from "@boomtown/shared";
-import type { ClientEvent, ServerEvent } from "@boomtown/shared";
+import {
+  INPUT_BUTTON,
+  INTERACT,
+  PROTOCOL,
+  PROTOCOL_VERSION,
+  ServerEventSchema,
+} from "@boomtown/shared";
+import type { ClientEvent, ServerEvent, Vec3 } from "@boomtown/shared";
+import { TOWN_SQUARE } from "@boomtown/world";
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "error";
 export type WelcomeEvent = Extract<ServerEvent, { type: "welcome" }>;
 export type SnapshotEvent = Extract<ServerEvent, { type: "snapshot" }>;
+export type ShotEvent = Extract<ServerEvent, { type: "shot_fired" }>;
+export type SkillStartedEvent = Extract<ServerEvent, { type: "skill_started" }>;
+export type InteractResolvedEvent = Extract<ServerEvent, { type: "interact_resolved" }>;
+export type RoundEndedEvent = Extract<ServerEvent, { type: "round_ended" }>;
+
+/** 客户端瞄准状态；由镜头写入，渲染与输入共用同一份朝向。 */
+export interface LookState {
+  yaw: number;
+  pitch: number;
+}
+
+export interface InteractTarget {
+  action: "ammo" | "pickup";
+  targetId: string;
+  label: string;
+}
+
+/** 距离最近的弹药箱/武器架；仅用于 E 键提示与请求，是否接受由服务端裁决。 */
+export function findInteractable(position: Vec3 | null | undefined): InteractTarget | null {
+  if (!position) return null;
+  const candidates: Array<{ target: InteractTarget; distance: number }> = [];
+  for (const crate of TOWN_SQUARE.gameLayer.ammoCrates) {
+    candidates.push({
+      target: { action: "ammo", targetId: crate.id, label: "补充弹药" },
+      distance: Math.hypot(position.x - crate.position.x, position.z - crate.position.z),
+    });
+  }
+  for (const rack of TOWN_SQUARE.gameLayer.weaponRacks) {
+    candidates.push({
+      target: { action: "pickup", targetId: rack.id, label: "拾取武器" },
+      distance: Math.hypot(position.x - rack.position.x, position.z - rack.position.z),
+    });
+  }
+  candidates.sort((a, b) => a.distance - b.distance);
+  const nearest = candidates[0];
+  return nearest && nearest.distance <= INTERACT.RANGE_M ? nearest.target : null;
+}
 
 interface NetworkCallbacks {
   onIdentity(playerId: string): void;
   onWelcome(event: WelcomeEvent): void;
   onSnapshot(event: SnapshotEvent): void;
+  onShot(event: ShotEvent): void;
+  onSkillStarted(event: SkillStartedEvent): void;
+  onInteractResolved(event: InteractResolvedEvent): void;
+  onRoundEnded(event: RoundEndedEvent): void;
   onStatus(status: ConnectionStatus, message: string): void;
 }
 
 const STORAGE_PREFIX = "boomtown.movement.v1";
+const LOOK_SENSITIVITY = 0.0022;
 
 /** geckos.io 浏览器会话；刷新当前标签页时保留身份和重连凭证。 */
 export class GameNetwork {
   private readonly callbacks: NetworkCallbacks;
+  private readonly look: { current: LookState };
+  private readonly position: { current: Vec3 | null };
   private channel: ClientChannel | null = null;
   private playerId = "";
   private sessionToken = "";
@@ -31,9 +82,19 @@ export class GameNetwork {
   private retryHandle: number | null = null;
   private ready = false;
   private disposed = false;
+  private firing = false;
+  private pendingReload = false;
+  /** 已发送加入请求的通道，避免 geckos 重复触发 onConnect 时重复 join */
+  private joinedChannel: ClientChannel | null = null;
 
-  constructor(callbacks: NetworkCallbacks) {
+  constructor(
+    callbacks: NetworkCallbacks,
+    look: { current: LookState },
+    position: { current: Vec3 | null },
+  ) {
     this.callbacks = callbacks;
+    this.look = look;
+    this.position = position;
   }
 
   start(): void {
@@ -47,6 +108,10 @@ export class GameNetwork {
     window.addEventListener("keydown", this.onKeyDown);
     window.addEventListener("keyup", this.onKeyUp);
     window.addEventListener("blur", this.onBlur);
+    window.addEventListener("mousedown", this.onMouseDown);
+    window.addEventListener("mouseup", this.onMouseUp);
+    window.addEventListener("mousemove", this.onMouseMove);
+    document.addEventListener("pointerlockchange", this.onPointerLockChange);
     this.inputHandle = window.setInterval(() => this.sendInput(), 1000 / PROTOCOL.TICK_RATE);
     this.connect();
   }
@@ -57,6 +122,10 @@ export class GameNetwork {
     window.removeEventListener("keydown", this.onKeyDown);
     window.removeEventListener("keyup", this.onKeyUp);
     window.removeEventListener("blur", this.onBlur);
+    window.removeEventListener("mousedown", this.onMouseDown);
+    window.removeEventListener("mouseup", this.onMouseUp);
+    window.removeEventListener("mousemove", this.onMouseMove);
+    document.removeEventListener("pointerlockchange", this.onPointerLockChange);
     if (this.inputHandle !== null) window.clearInterval(this.inputHandle);
     if (this.retryHandle !== null) window.clearTimeout(this.retryHandle);
     this.inputHandle = null;
@@ -97,8 +166,10 @@ export class GameNetwork {
     channel.on("server_event", (data: unknown) => this.onServerEvent(channel, data));
     channel.onDisconnect(() => {
       if (!this.isCurrent(channel)) return;
+      if (this.joinedChannel === channel) this.joinedChannel = null;
       this.ready = false;
       this.keys.clear();
+      this.firing = false;
       this.scheduleReconnect(800, "连接中断，正在恢复席位");
     });
     void channel.onConnect((error) => {
@@ -107,6 +178,8 @@ export class GameNetwork {
         this.scheduleReconnect(1_000, `连接失败：${error.message}`);
         return;
       }
+      if (this.joinedChannel === channel) return;
+      this.joinedChannel = channel;
       this.sendJoin(channel);
     });
   }
@@ -147,12 +220,29 @@ export class GameNetwork {
       case "snapshot":
         this.callbacks.onSnapshot(event);
         break;
+      case "shot_fired":
+        this.callbacks.onShot(event);
+        break;
+      case "skill_started":
+        this.callbacks.onSkillStarted(event);
+        break;
+      case "interact_resolved":
+        this.callbacks.onInteractResolved(event);
+        break;
+      case "round_ended":
+        this.callbacks.onRoundEnded(event);
+        break;
       case "error":
         if (event.code === "reconnect_expired") {
           this.ready = false;
           this.reconnectToken = null;
           sessionStorage.removeItem(`${STORAGE_PREFIX}.reconnectToken`);
           this.scheduleReconnect(0, "原席位已过期，正在重新加入");
+        } else if (event.code === "forbidden" || event.code === "invalid_message") {
+          // 操作级拒绝（如非 Boss 释放技能）不中断连接
+        } else if (event.code === "already_joined") {
+          // 席位已存在说明本玩家的加入已经生效，重复 join 不应中断会话
+          if (!this.ready) this.scheduleReconnect(600, "席位已存在，正在恢复会话");
         } else {
           this.ready = false;
           this.callbacks.onStatus("error", event.message);
@@ -165,22 +255,56 @@ export class GameNetwork {
 
   private sendInput(): void {
     if (!this.ready || !this.channel || this.disposed) return;
+    const forwardAmount = Number(this.keys.has("KeyW")) - Number(this.keys.has("KeyS"));
+    const strafeAmount = Number(this.keys.has("KeyD")) - Number(this.keys.has("KeyA"));
+    const yaw = this.look.current.yaw;
+    const forward = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+    const right = { x: Math.cos(yaw), z: -Math.sin(yaw) };
     const move = {
-      x: Number(this.keys.has("KeyD")) - Number(this.keys.has("KeyA")),
-      z: Number(this.keys.has("KeyS")) - Number(this.keys.has("KeyW")),
+      x: forward.x * forwardAmount + right.x * strafeAmount,
+      z: forward.z * forwardAmount + right.z * strafeAmount,
     };
+    let buttons = this.firing ? INPUT_BUTTON.FIRE : 0;
+    if (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")) {
+      buttons |= INPUT_BUTTON.SPRINT;
+    }
+    if (this.pendingReload) {
+      buttons |= INPUT_BUTTON.RELOAD;
+      this.pendingReload = false;
+    }
     const event: ClientEvent = {
       type: "input",
       sequence: ++this.sequence,
       clientTimeMs: Date.now(),
       move,
-      yaw: 0,
-      pitch: 0,
-      buttons: this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")
-        ? INPUT_BUTTON.SPRINT
-        : 0,
+      yaw: this.look.current.yaw,
+      pitch: this.look.current.pitch,
+      buttons,
     };
     this.channel.emit("client_event", JSON.stringify(event));
+  }
+
+  private sendSelectWeapon(weapon: "pistol" | "smg" | "rifle"): void {
+    if (!this.ready || !this.channel) return;
+    const event: ClientEvent = { type: "select_weapon", weapon };
+    this.channel.emit("client_event", JSON.stringify(event));
+  }
+
+  private sendSkill(): void {
+    if (!this.ready || !this.channel) return;
+    const event: ClientEvent = {
+      type: "skill",
+      skill: "stomp",
+      clientTimeMs: Date.now(),
+      aim: { x: 0, y: 0, z: 0 },
+    };
+    this.channel.emit("client_event", JSON.stringify(event), { reliable: true });
+  }
+
+  private sendInteract(action: "ammo" | "pickup", targetId: string): void {
+    if (!this.ready || !this.channel) return;
+    const event: ClientEvent = { type: "interact", action, targetId };
+    this.channel.emit("client_event", JSON.stringify(event), { reliable: true });
   }
 
   private scheduleReconnect(delayMs: number, message: string): void {
@@ -208,6 +332,36 @@ export class GameNetwork {
     if (this.isMovementKey(event.code)) {
       this.keys.add(event.code);
       event.preventDefault();
+      return;
+    }
+    if (event.repeat) return;
+    switch (event.code) {
+      case "KeyR":
+        this.pendingReload = true;
+        event.preventDefault();
+        break;
+      case "Digit1":
+        this.sendSelectWeapon("pistol");
+        break;
+      case "Digit2":
+        this.sendSelectWeapon("smg");
+        break;
+      case "Digit3":
+        this.sendSelectWeapon("rifle");
+        break;
+      case "KeyQ":
+        this.sendSkill();
+        break;
+      case "KeyE": {
+        const target = findInteractable(this.position.current);
+        if (target) {
+          this.sendInteract(target.action, target.targetId);
+          event.preventDefault();
+        }
+        break;
+      }
+      default:
+        break;
     }
   };
 
@@ -220,6 +374,41 @@ export class GameNetwork {
 
   private readonly onBlur = (): void => {
     this.keys.clear();
+    this.firing = false;
+  };
+
+  private readonly onMouseDown = (event: MouseEvent): void => {
+    if (event.button !== 0) return;
+    const canvas = event.target;
+    if (!(canvas instanceof HTMLCanvasElement)) return;
+    if (document.pointerLockElement !== canvas) {
+      try {
+        void canvas.requestPointerLock();
+      } catch {
+        // 浏览器拒绝锁定时仍可通过重复点击重试
+      }
+      return;
+    }
+    this.firing = true;
+  };
+
+  private readonly onMouseUp = (event: MouseEvent): void => {
+    if (event.button === 0) this.firing = false;
+  };
+
+  private readonly onMouseMove = (event: MouseEvent): void => {
+    if (!(document.pointerLockElement instanceof HTMLCanvasElement)) return;
+    this.look.current.yaw -= event.movementX * LOOK_SENSITIVITY;
+    this.look.current.pitch = Math.max(
+      -1.2,
+      Math.min(1.2, this.look.current.pitch - event.movementY * LOOK_SENSITIVITY),
+    );
+  };
+
+  private readonly onPointerLockChange = (): void => {
+    if (!(document.pointerLockElement instanceof HTMLCanvasElement)) {
+      this.firing = false;
+    }
   };
 
   private isMovementKey(code: string): boolean {

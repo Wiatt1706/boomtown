@@ -65,6 +65,9 @@ export class PermanentRoom {
   private phaseEndsAtMs: number | null = null;
   private readonly players = new Map<string, PlayerSeat>();
   private events: PermanentRoomEvent[] = [];
+  private roundStartedAtMs: number | null = null;
+  private roundBossKills = 0;
+  private roundSkillHits = 0;
 
   join(playerId: string, nowMs: number): JoinResult {
     this.expireDisconnected(nowMs);
@@ -178,6 +181,7 @@ export class PermanentRoom {
     }
 
     seat.deathStreak += 1;
+    this.roundBossKills += 1;
     const delayMs = Math.min(
       ROOM.GUARD_RESPAWN_BASE_MS + (seat.deathStreak - 1) * ROOM.GUARD_RESPAWN_STEP_MS,
       ROOM.GUARD_RESPAWN_CAP_MS,
@@ -202,6 +206,12 @@ export class PermanentRoom {
     if (!seat) return false;
     seat.bossScore += points;
     return true;
+  }
+
+  /** 记录 Boss 技能有效命中守卫的次数，用于回合结算。 */
+  recordSkillHits(count: number): void {
+    if (this.phase !== ROOM_PHASE.FIGHTING || count <= 0) return;
+    this.roundSkillHits += count;
   }
 
   tick(nowMs: number): void {
@@ -320,6 +330,11 @@ export class PermanentRoom {
       reason,
       endedAtMs: nowMs,
       nextRoundAtMs,
+      stats: {
+        survivalMs: Math.max(0, nowMs - (this.roundStartedAtMs ?? nowMs)),
+        kills: this.roundBossKills,
+        skillHits: this.roundSkillHits,
+      },
     });
 
     this.bossId = null;
@@ -361,6 +376,9 @@ export class PermanentRoom {
 
     this.round += 1;
     this.bossId = nextBoss.id;
+    this.roundStartedAtMs = nowMs;
+    this.roundBossKills = 0;
+    this.roundSkillHits = 0;
     this.setPhase(ROOM_PHASE.FIGHTING, nowMs, null);
 
     for (const seat of this.players.values()) {

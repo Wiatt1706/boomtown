@@ -1,10 +1,16 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { ActorSnapshot, RoomSnapshot } from "@boomtown/shared";
-import { GameNetwork } from "./game-network";
-import type { ConnectionStatus } from "./game-network";
+import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
+import { GameNetwork, findInteractable } from "./game-network";
+import type {
+  ConnectionStatus,
+  InteractResolvedEvent,
+  LookState,
+  RoundEndedEvent,
+} from "./game-network";
 import { GameScene } from "./game-scene";
+import type { ShotTracerState, StompWarningState } from "./game-scene";
 
 const STATUS_TEXT: Record<ConnectionStatus, string> = {
   connecting: "连接中",
@@ -22,30 +28,114 @@ const PHASE_TEXT: Record<RoomSnapshot["phase"], string> = {
   NEXT_ROUND: "分配回合",
 };
 
+const INTERACT_REASON: Record<string, string> = {
+  cooldown: "补给冷却中",
+  no_need: "无需补给",
+  out_of_range: "距离太远",
+  unavailable: "暂不可用",
+  forbidden: "无法交互",
+  not_found: "目标不存在",
+  unsupported: "暂不支持",
+};
+
+const TRACER_LIFETIME_MS = 180;
+const NOTICE_LIFETIME_MS = 2400;
+
 export default function Home() {
   const network = useRef<GameNetwork | null>(null);
+  const look = useRef<LookState>({ yaw: 0, pitch: 0 });
+  const localPosition = useRef<Vec3 | null>(null);
+  const shotId = useRef(0);
+  const stompId = useRef(0);
+  const playerIdRef = useRef("");
   const [playerId, setPlayerId] = useState("");
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [actors, setActors] = useState<ActorSnapshot[]>([]);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
   const [statusMessage, setStatusMessage] = useState("正在启动游戏客户端");
+  const [serverNow, setServerNow] = useState(0);
+  const [shots, setShots] = useState<ShotTracerState[]>([]);
+  const [stomp, setStomp] = useState<StompWarningState | null>(null);
+  const [stompReadyAtMs, setStompReadyAtMs] = useState(0);
+  const [notice, setNotice] = useState<{ text: string; receivedAt: number } | null>(null);
+  const [roundSummary, setRoundSummary] = useState<RoundEndedEvent | null>(null);
+  const [hitMarkerAt, setHitMarkerAt] = useState(0);
 
   useEffect(() => {
-    const client = new GameNetwork({
-      onIdentity: setPlayerId,
-      onWelcome: (event) => {
-        setPlayerId(event.playerId);
-        setRoom(event.room);
+    const client = new GameNetwork(
+      {
+        onIdentity: (id) => {
+          playerIdRef.current = id;
+          setPlayerId(id);
+        },
+        onWelcome: (event) => {
+          playerIdRef.current = event.playerId;
+          setPlayerId(event.playerId);
+          setRoom(event.room);
+        },
+        onSnapshot: (event) => {
+          setRoom(event.room);
+          setActors(event.actors);
+          setServerNow(event.serverTimeMs);
+          const cutoff = performance.now() - TRACER_LIFETIME_MS;
+          setShots((previous) =>
+            previous.some((shot) => shot.receivedAt < cutoff)
+              ? previous.filter((shot) => shot.receivedAt >= cutoff)
+              : previous,
+          );
+          setStomp((previous) =>
+            previous && performance.now() - previous.startedAt > previous.durationMs
+              ? null
+              : previous,
+          );
+          setNotice((previous) =>
+            previous && performance.now() - previous.receivedAt > NOTICE_LIFETIME_MS
+              ? null
+              : previous,
+          );
+          if (event.room.phase === "FIGHTING") {
+            setRoundSummary((previous) => (previous ? null : previous));
+          }
+        },
+        onShot: (event) => {
+          const receivedAt = performance.now();
+          setShots((previous) => [
+            ...previous.filter((shot) => shot.receivedAt >= receivedAt - TRACER_LIFETIME_MS),
+            { id: ++shotId.current, from: event.from, to: event.to, receivedAt },
+          ]);
+          if (event.playerId === playerIdRef.current && event.hitPlayerId) {
+            setHitMarkerAt(receivedAt);
+          }
+        },
+        onSkillStarted: (event) => {
+          setStompReadyAtMs(event.cooldownEndsAtMs);
+          if (event.skill === "stomp") {
+            setStomp({
+              id: ++stompId.current,
+              startedAt: performance.now(),
+              durationMs: Math.max(0, event.windupEndsAtMs - event.startedAtMs),
+            });
+          }
+        },
+        onInteractResolved: (event: InteractResolvedEvent) => {
+          const text = event.accepted
+            ? event.action === "pickup"
+              ? "已拾取武器"
+              : "已补充弹药"
+            : INTERACT_REASON[event.reason ?? ""] ?? "交互失败";
+          setNotice({ text, receivedAt: performance.now() });
+        },
+        onRoundEnded: (event: RoundEndedEvent) => {
+          setRoundSummary(event);
+        },
+        onStatus: (nextStatus, message) => {
+          setStatus(nextStatus);
+          setStatusMessage(message);
+        },
       },
-      onSnapshot: (event) => {
-        setRoom(event.room);
-        setActors(event.actors);
-      },
-      onStatus: (nextStatus, message) => {
-        setStatus(nextStatus);
-        setStatusMessage(message);
-      },
-    });
+      look,
+      localPosition,
+    );
     network.current = client;
     client.start();
     return () => {
@@ -55,15 +145,86 @@ export default function Home() {
   }, []);
 
   const localActor = actors.find((actor) => actor.playerId === playerId);
-  const connectedCount = room?.players.filter((player) => player.connection === "connected").length ?? 0;
+  const localPlayer = room?.players.find((player) => player.id === playerId);
+  const bossActor = room?.bossId
+    ? actors.find((actor) => actor.playerId === room.bossId)
+    : undefined;
+  const connectedCount =
+    room?.players.filter((player) => player.connection === "connected").length ?? 0;
+
+  const hpPercent = localActor
+    ? Math.max(0, Math.min(100, (localActor.hp / localActor.maxHp) * 100))
+    : 0;
+  const bossPercent = bossActor
+    ? Math.max(0, Math.min(100, (bossActor.hp / bossActor.maxHp) * 100))
+    : 0;
+  const respawnSeconds =
+    localPlayer && !localPlayer.alive && localPlayer.respawnAtMs !== null
+      ? Math.max(0, Math.ceil((localPlayer.respawnAtMs - serverNow) / 1000))
+      : null;
+  const stompRemaining = Math.max(0, Math.ceil((stompReadyAtMs - serverNow) / 1000));
+  const isBoss = localPlayer?.role === "boss";
+  const interactTarget = isBoss ? null : findInteractable(localActor?.position ?? null);
+  const showSummary = roundSummary !== null && room !== null && room.phase !== "FIGHTING";
+  const nextRoundSeconds =
+    room?.phaseEndsAtMs != null
+      ? Math.max(0, Math.ceil((room.phaseEndsAtMs - serverNow) / 1000))
+      : null;
+  const hitMarker = hitMarkerAt > 0 && performance.now() - hitMarkerAt < 200;
+
+  useEffect(() => {
+    localPosition.current = localActor?.position ?? null;
+  }, [localActor]);
 
   return (
     <main className="game-shell">
-      <GameScene actors={actors} room={room} localPlayerId={playerId} />
+      <GameScene
+        actors={actors}
+        room={room}
+        localPlayerId={playerId}
+        look={look}
+        shots={shots}
+        stomp={stomp}
+      />
+
+      {!isBoss && <div className={`crosshair ${hitMarker ? "hit" : ""}`} aria-hidden="true" />}
+
+      {showSummary && roundSummary && (
+        <section
+          className="round-summary"
+          aria-label="回合结算"
+          data-testid="round-summary"
+          data-survival={roundSummary.stats.survivalMs}
+          data-kills={roundSummary.stats.kills}
+          data-skill-hits={roundSummary.stats.skillHits}
+        >
+          <span className="summary-eyebrow">
+            {roundSummary.reason === "boss_defeated" ? "BOSS 被击败" : "Boss 离场"}
+          </span>
+          <h2>第 {roundSummary.round} 回合结算</h2>
+          <dl>
+            <div>
+              <dt>存活时长</dt>
+              <dd>{(roundSummary.stats.survivalMs / 1000).toFixed(1)}s</dd>
+            </div>
+            <div>
+              <dt>击倒守卫</dt>
+              <dd>{roundSummary.stats.kills}</dd>
+            </div>
+            <div>
+              <dt>技能命中</dt>
+              <dd>{roundSummary.stats.skillHits}</dd>
+            </div>
+          </dl>
+          {nextRoundSeconds !== null && (
+            <p className="summary-countdown">下一回合 {nextRoundSeconds}s</p>
+          )}
+        </section>
+      )}
 
       <header className="top-hud">
         <div>
-          <p className="eyebrow">BOOMTOWN · 移动同步切片</p>
+          <p className="eyebrow">BOOMTOWN · 双人战斗切片</p>
           <h1>怪兽小镇大作战</h1>
         </div>
         <div className={`status-pill ${status}`} data-testid="connection-status">
@@ -71,6 +232,21 @@ export default function Home() {
           {STATUS_TEXT[status]}
         </div>
       </header>
+
+      {bossActor && (
+        <section className="boss-hud" aria-label="Boss 状态">
+          <div className="boss-heading">
+            <span>BOSS · {bossActor.playerId.slice(0, 8)}</span>
+            <strong data-testid="boss-hp" data-hp={bossActor.hp}>
+              {Math.ceil(bossActor.hp).toLocaleString()} /{" "}
+              {Math.ceil(bossActor.maxHp).toLocaleString()}
+            </strong>
+          </div>
+          <div className="hp-track boss">
+            <div className="hp-fill boss" style={{ width: `${bossPercent}%` }} />
+          </div>
+        </section>
+      )}
 
       <section className="round-hud" aria-label="房间状态">
         <div>
@@ -115,9 +291,52 @@ export default function Home() {
         </div>
       </aside>
 
-      <section className="local-hud">
-        <span className="local-label">本地玩家</span>
+      <section
+        className="local-hud"
+        data-role={isBoss ? "boss" : "guard"}
+        data-alive={localPlayer?.alive ?? false}
+      >
+        <span className="local-label">
+          {isBoss ? "本地玩家 · BOSS" : "本地玩家 · 守卫"}
+        </span>
         <strong data-testid="player-id">{playerId || "正在分配"}</strong>
+
+        <div className="hp-track local">
+          <div className="hp-fill local" style={{ width: `${hpPercent}%` }} />
+        </div>
+        <span data-testid="local-hp" data-hp={localActor?.hp ?? ""}>
+          生命 {localActor ? `${Math.ceil(localActor.hp)} / ${Math.ceil(localActor.maxHp)}` : "等待快照"}
+        </span>
+
+        {isBoss ? (
+          <span data-testid="skill-status">
+            Q 践踏：{stompRemaining > 0 ? `冷却 ${stompRemaining}s` : "就绪"}
+          </span>
+        ) : (
+          <span data-testid="local-ammo" data-magazine={localActor?.magazine ?? ""}>
+            {localActor ? `${localActor.weaponName} · ${localActor.magazine} / ${localActor.reserve ?? "∞"}` : "武器等待快照"}
+            {localActor && localActor.reloadingUntilMs > serverNow ? " · 换弹中" : ""}
+          </span>
+        )}
+
+        {respawnSeconds !== null && (
+          <span className="respawn-countdown" data-testid="respawn-countdown">
+            已倒下 · {respawnSeconds}s 后复活
+          </span>
+        )}
+
+        {interactTarget && (
+          <span className="interact-hint" data-testid="interact-hint" data-target={interactTarget.targetId}>
+            <kbd>E</kbd> {interactTarget.label}
+          </span>
+        )}
+
+        {notice && (
+          <span className="interact-notice" data-testid="interact-notice">
+            {notice.text}
+          </span>
+        )}
+
         <span>
           坐标 XZ：
           <output
@@ -136,8 +355,12 @@ export default function Home() {
       <footer className="controls-hud">
         <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动</span>
         <span><kbd>Shift</kbd> 加速</span>
-        <span>新标签页自动创建第二名玩家</span>
-        <span>刷新当前标签页可恢复席位</span>
+        <span><kbd>左键</kbd> 射击</span>
+        <span><kbd>R</kbd> 换弹</span>
+        <span><kbd>E</kbd> 拾取 / 补给</span>
+        <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切枪</span>
+        <span><kbd>Q</kbd> 践踏（Boss）</span>
+        <span>点击画面锁定视角</span>
       </footer>
 
       {(status === "connecting" || status === "reconnecting" || status === "error") && (

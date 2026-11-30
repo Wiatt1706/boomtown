@@ -5,6 +5,8 @@ import type { ServerEvent } from "@boomtown/shared";
 import { PermanentRoom } from "./room.js";
 import { ConnectionManager, Dispatcher } from "./connection-manager.js";
 import { ActorManager } from "./actor-manager.js";
+import { DEFAULT_COMBAT } from "./content.js";
+import type { CombatConfig } from "./content.js";
 
 /** 生产与测试共用的最小 channel 接口：GameServer 只依赖这些能力。 */
 export interface ChannelLike {
@@ -31,10 +33,13 @@ export class GameServer {
   private snapshotHandle: ReturnType<typeof setInterval> | null = null;
   private tick = 0;
 
-  constructor(private readonly now: () => number = () => Date.now()) {
+  constructor(
+    private readonly now: () => number = () => Date.now(),
+    combat: CombatConfig = DEFAULT_COMBAT,
+  ) {
     this.room = new PermanentRoom();
     this.connections = new ConnectionManager();
-    this.actors = new ActorManager();
+    this.actors = new ActorManager(combat);
     this.dispatcher = new Dispatcher(this.room, this.connections, this.actors);
   }
 
@@ -121,11 +126,21 @@ export class GameServer {
     this.tick += 1;
     const nowMs = this.now();
     this.room.tick(nowMs);
-    const events = this.room.drainEvents();
-    const roomSnapshot = this.room.getSnapshot();
-    this.actors.sync(roomSnapshot, events);
-    this.actors.tick(roomSnapshot, nowMs);
-    this.broadcastEvents(events);
+    const roomEvents = this.room.drainEvents();
+    this.actors.sync(this.room.getSnapshot(), roomEvents);
+
+    const outcome = this.actors.tick(this.room.getSnapshot(), nowMs);
+    if (outcome.stompHits > 0) this.room.recordSkillHits(outcome.stompHits);
+    for (const guardId of outcome.killedGuards) {
+      this.room.killGuard(guardId, nowMs);
+    }
+    if (outcome.bossDefeated) this.room.defeatBoss(nowMs);
+
+    const combatEvents = this.room.drainEvents();
+    if (combatEvents.length > 0) {
+      this.actors.sync(this.room.getSnapshot(), combatEvents);
+    }
+    this.broadcastEvents([...roomEvents, ...outcome.events, ...combatEvents]);
   }
 
   private broadcastSnapshot(): void {

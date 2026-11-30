@@ -81,6 +81,7 @@ test("回合事件要求真实玩家 Boss 和明确的结算原因", () => {
     reason: "boss_left",
     endedAtMs: 11_000,
     nextRoundAtMs: 21_000,
+    stats: { survivalMs: 1_000, kills: 0, skillHits: 0 },
   };
 
   assert.equal(RoundStartedEventSchema.safeParse(started).success, true);
@@ -91,6 +92,10 @@ test("回合事件要求真实玩家 Boss 和明确的结算原因", () => {
     true,
   );
   assert.equal(RoundEndedEventSchema.safeParse({ ...ended, reason: "ai_takeover" }).success, false);
+  assert.equal(
+    RoundEndedEventSchema.safeParse({ ...ended, stats: { survivalMs: 1_000 } }).success,
+    false,
+  );
 });
 
 test("完整房间循环的输出可直接通过快照与线上事件协议校验", () => {

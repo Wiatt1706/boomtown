@@ -119,6 +119,13 @@ export const ActorSnapshotSchema = z.object({
   yaw: z.number().finite(),
   pitch: z.number().finite(),
   hp: z.number().nonnegative(),
+  maxHp: z.number().positive(),
+  weapon: WeaponMessageSchema,
+  weaponName: z.string().min(1),
+  magazine: z.number().int().nonnegative(),
+  reserve: z.number().int().nonnegative().nullable(),
+  /** 0 表示未换弹；否则为完成换弹的服务端时间 */
+  reloadingUntilMs: z.number().int().nonnegative(),
 });
 export type ActorSnapshot = z.infer<typeof ActorSnapshotSchema>;
 
@@ -248,6 +255,16 @@ export const PlayerRespawnedEventSchema = z.object({
   protectedUntilMs: z.number().int().nonnegative(),
 });
 
+export const RoundStatsSchema = z.object({
+  /** Boss 本回合存活时长（ms） */
+  survivalMs: z.number().int().nonnegative(),
+  /** Boss 击倒守卫次数 */
+  kills: z.number().int().nonnegative(),
+  /** Boss 技能命中守卫次数 */
+  skillHits: z.number().int().nonnegative(),
+});
+export type RoundStats = z.infer<typeof RoundStatsSchema>;
+
 export const RoundEndedEventSchema = z.object({
   type: z.literal("round_ended"),
   round: z.number().int().positive(),
@@ -255,6 +272,7 @@ export const RoundEndedEventSchema = z.object({
   reason: RoundEndReasonSchema,
   endedAtMs: z.number().int().nonnegative(),
   nextRoundAtMs: z.number().int().nonnegative(),
+  stats: RoundStatsSchema,
 });
 
 export const RoundStartedEventSchema = z.object({
@@ -270,7 +288,19 @@ export const SkillStartedEventSchema = z.object({
   skill: BossSkillSchema,
   startedAtMs: z.number().int().nonnegative(),
   windupEndsAtMs: z.number().int().nonnegative(),
+  cooldownEndsAtMs: z.number().int().nonnegative(),
   aim: Vec3MessageSchema,
+});
+
+export const ShotFiredEventSchema = z.object({
+  type: z.literal("shot_fired"),
+  playerId: z.string().min(1),
+  weapon: WeaponMessageSchema,
+  from: Vec3MessageSchema,
+  to: Vec3MessageSchema,
+  hitPlayerId: z.string().min(1).nullable(),
+  damage: z.number().nonnegative(),
+  atMs: z.number().int().nonnegative(),
 });
 
 export const InteractResolvedEventSchema = z.object({
@@ -327,6 +357,7 @@ export const ServerEventSchema = z.discriminatedUnion("type", [
   RoundEndedEventSchema,
   RoundStartedEventSchema,
   SkillStartedEventSchema,
+  ShotFiredEventSchema,
   InteractResolvedEventSchema,
   ScenePendingEventSchema,
   SceneAppliedEventSchema,

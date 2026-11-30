@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PROTOCOL_VERSION, ROOM, ROOM_PHASE, ServerEventSchema } from "@boomtown/shared";
+import {
+  INPUT_BUTTON,
+  PROTOCOL_VERSION,
+  ROOM,
+  ROOM_PHASE,
+  ServerEventSchema,
+} from "@boomtown/shared";
 import type { ServerEvent } from "@boomtown/shared";
 import { GameServer } from "./server.js";
+import { DEFAULT_COMBAT } from "./content.js";
 
 class MockChannel {
   id = Math.random().toString(36).slice(2, 10);
@@ -268,4 +275,48 @@ test("GameServer.start/stop 管理定时循环且可重复停止", async () => {
   server.stop();
   server.stop();
   assert.ok(server);
+});
+
+test("守卫射击击破 Boss 后只结算一次并广播权威伤害", () => {
+  let now = 0;
+  const combat = { ...DEFAULT_COMBAT, bossHp: 34 };
+  const server = new GameServer(() => now, combat);
+  const bossChannel = new MockChannel();
+  const guardChannel = new MockChannel();
+  joinPlayer(server, bossChannel, "boss");
+  joinPlayer(server, guardChannel, "guard");
+
+  now = 10_000;
+  server.tickNow();
+  assert.equal(server.getRoom().getSnapshot().bossId, "boss");
+
+  now = 11_000;
+  server.handleClientEventChannel(
+    guardChannel,
+    JSON.stringify({
+      type: "input",
+      sequence: 1,
+      clientTimeMs: now,
+      move: { x: 0, z: 0 },
+      yaw: 0,
+      pitch: 0,
+      buttons: INPUT_BUTTON.FIRE,
+    }),
+  );
+  server.tickNow();
+
+  const shot = eventsOf(guardChannel, "shot_fired")[0];
+  assert.ok(shot);
+  assert.equal(shot.hitPlayerId, "boss");
+  assert.equal(server.getRoom().getSnapshot().phase, ROOM_PHASE.INTERMISSION);
+  assert.equal(server.getActors().getSnapshot().find((actor) => actor.playerId === "boss")?.hp, 0);
+  const ended = eventsOf(bossChannel, "round_ended");
+  assert.equal(ended.length, 1);
+  assert.equal(ended[0].reason, "boss_defeated");
+  assert.equal(ended[0].stats.survivalMs, 1_000);
+  assert.equal(ended[0].stats.kills, 0);
+  assert.equal(ended[0].stats.skillHits, 0);
+
+  server.tickNow();
+  assert.equal(eventsOf(bossChannel, "round_ended").length, 1);
 });

@@ -27,6 +27,11 @@ export const ROOM = {
   RECONNECT_GRACE_MS: 30_000,
 } as const;
 
+/** 交互距离（米）；服务端校验，客户端仅用于提示。 */
+export const INTERACT = {
+  RANGE_M: 3,
+} as const;
+
 export const ROLE = {
   BOSS: "boss",
   GUARD: "guard",
