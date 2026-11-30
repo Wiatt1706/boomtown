@@ -130,7 +130,7 @@ export class GameServer {
     this.actors.sync(this.room.getSnapshot(), roomEvents);
 
     const outcome = this.actors.tick(this.room.getSnapshot(), nowMs);
-    if (outcome.stompHits > 0) this.room.recordSkillHits(outcome.stompHits);
+    if (outcome.skillHits > 0) this.room.recordSkillHits(outcome.skillHits);
     for (const guardId of outcome.killedGuards) {
       this.room.killGuard(guardId, nowMs);
     }

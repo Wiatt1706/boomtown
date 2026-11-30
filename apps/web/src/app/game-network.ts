@@ -17,6 +17,7 @@ export type WelcomeEvent = Extract<ServerEvent, { type: "welcome" }>;
 export type SnapshotEvent = Extract<ServerEvent, { type: "snapshot" }>;
 export type ShotEvent = Extract<ServerEvent, { type: "shot_fired" }>;
 export type SkillStartedEvent = Extract<ServerEvent, { type: "skill_started" }>;
+export type BossPhaseChangedEvent = Extract<ServerEvent, { type: "boss_phase_changed" }>;
 export type InteractResolvedEvent = Extract<ServerEvent, { type: "interact_resolved" }>;
 export type RoundEndedEvent = Extract<ServerEvent, { type: "round_ended" }>;
 
@@ -59,6 +60,7 @@ interface NetworkCallbacks {
   onSnapshot(event: SnapshotEvent): void;
   onShot(event: ShotEvent): void;
   onSkillStarted(event: SkillStartedEvent): void;
+  onBossPhaseChanged(event: BossPhaseChangedEvent): void;
   onInteractResolved(event: InteractResolvedEvent): void;
   onRoundEnded(event: RoundEndedEvent): void;
   onStatus(status: ConnectionStatus, message: string): void;
@@ -226,6 +228,9 @@ export class GameNetwork {
       case "skill_started":
         this.callbacks.onSkillStarted(event);
         break;
+      case "boss_phase_changed":
+        this.callbacks.onBossPhaseChanged(event);
+        break;
       case "interact_resolved":
         this.callbacks.onInteractResolved(event);
         break;
@@ -290,13 +295,19 @@ export class GameNetwork {
     this.channel.emit("client_event", JSON.stringify(event));
   }
 
-  private sendSkill(): void {
+  private sendSkill(skill: "stomp" | "breath"): void {
     if (!this.ready || !this.channel) return;
+    const { yaw, pitch } = this.look.current;
     const event: ClientEvent = {
       type: "skill",
-      skill: "stomp",
+      skill,
       clientTimeMs: Date.now(),
-      aim: { x: 0, y: 0, z: 0 },
+      // 喷射方向锁定为当前镜头朝向；践踏忽略方向。
+      aim: {
+        x: -Math.sin(yaw) * Math.cos(pitch),
+        y: Math.sin(pitch),
+        z: -Math.cos(yaw) * Math.cos(pitch),
+      },
     };
     this.channel.emit("client_event", JSON.stringify(event), { reliable: true });
   }
@@ -350,7 +361,10 @@ export class GameNetwork {
         this.sendSelectWeapon("rifle");
         break;
       case "KeyQ":
-        this.sendSkill();
+        this.sendSkill("stomp");
+        break;
+      case "KeyF":
+        this.sendSkill("breath");
         break;
       case "KeyE": {
         const target = findInteractable(this.position.current);

@@ -196,6 +196,22 @@ h1 {
   font-weight: 700;
 }
 
+.burn-status {
+  color: #ff9a5c !important;
+  font-weight: 700;
+  animation: burn-pulse 0.9s ease-in-out infinite;
+}
+
+@keyframes burn-pulse {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 .crosshair {
   position: absolute;
   z-index: 3;

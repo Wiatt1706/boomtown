@@ -166,7 +166,7 @@ test("回合开始按新角色重置出生点和 HP，不生成 AI Actor", () =>
   assert.equal(snapshot.bossId, "a");
   assert.deepEqual(boss.position, { x: 0, y: 0, z: -22 });
   assert.deepEqual(guard.position, { x: 0, y: 0, z: 24 });
-  assert.equal(boss.hp, Math.round(DEFAULT_COMBAT.bossHp * 0.65));
+  assert.equal(boss.hp, Math.round(DEFAULT_COMBAT.bossHp * balanceForGuards(1).hpFactor));
   assert.equal(guard.hp, 100);
   assert.equal(actors.getSnapshot().length, 2);
 });
@@ -315,14 +315,17 @@ test("回合开始时按守卫人数锁定 Boss 血量与践踏冷却", () => {
   room.tick(10_000);
   actors.sync(room.getSnapshot(), room.drainEvents());
 
-  assert.equal(actorOf(actors, "a").maxHp, Math.round(DEFAULT_COMBAT.bossHp * 0.725));
+  const balance = balanceForGuards(3);
+  assert.equal(actorOf(actors, "a").maxHp, Math.round(DEFAULT_COMBAT.bossHp * balance.hpFactor));
   const started = actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 11_000);
   assert.ok(started && started.type === "skill_started");
-  assert.equal(started.cooldownEndsAtMs - started.startedAtMs, 10_800);
+  assert.equal(
+    started.cooldownEndsAtMs - started.startedAtMs,
+    Math.round(DEFAULT_COMBAT.stomp.cooldownMs * balance.stompCooldownMult),
+  );
 
-  const balance = balanceForGuards(3);
-  closeTo(balance.hpFactor, 0.725);
-  closeTo(balance.stompCooldownMult, 1.2);
+  closeTo(balance.hpFactor, 1 / 3);
+  closeTo(balance.stompCooldownMult, 1.1875);
 });
 
 test("武器架拾取与弹药箱补给按服务端距离和冷却结算", () => {
@@ -386,5 +389,156 @@ test("武器架拾取与弹药箱补给按服务端距离和冷却结算", () =>
   );
   assert.equal(cooled.accepted, false);
   assert.equal(cooled.reason, "cooldown");
+});
+
+test("人数平衡按守卫人数线性缩放：1 人 = 1/9，9 人 = 1", () => {
+  closeTo(balanceForGuards(1).hpFactor, 1 / 9);
+  closeTo(balanceForGuards(5).hpFactor, 5 / 9);
+  closeTo(balanceForGuards(9).hpFactor, 1);
+  closeTo(balanceForGuards(1).stompCooldownMult, 1.25);
+  closeTo(balanceForGuards(9).stompCooldownMult, 1);
+});
+
+function createFightWithGuards(ids: string[], config?: CombatConfig) {
+  const room = new PermanentRoom();
+  const actors = new ActorManager(config);
+  for (const playerId of ids) {
+    room.join(playerId, 0);
+    actors.sync(room.getSnapshot(), room.drainEvents());
+  }
+  room.tick(10_000);
+  actors.sync(room.getSnapshot(), room.drainEvents());
+  return { room, actors };
+}
+
+const BREATH_EVENT: Extract<ClientEvent, { type: "skill" }> = {
+  type: "skill",
+  skill: "breath",
+  clientTimeMs: 0,
+  aim: { x: 0, y: 0, z: 1 },
+};
+
+test("Boss 喷射锁定方向，命中直线内守卫并附加灼烧，偏离方向不受影响", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    breath: {
+      ...DEFAULT_COMBAT.breath,
+      range: 80,
+      windupMs: 1_000,
+      beamDurationMs: 300,
+      damagePerSec: 200,
+      burnDurationMs: 3_000,
+      burnDps: 30,
+    },
+  };
+  const { room, actors } = createFightWithGuards(["a", "b", "c"], config);
+  assert.equal(room.getSnapshot().bossId, "a");
+  assert.deepEqual(actorOf(actors, "b").position, { x: 0, y: 0, z: 24 });
+  assert.deepEqual(actorOf(actors, "c").position, { x: -14, y: 0, z: 22 });
+
+  const started = actors.applySkill("a", BREATH_EVENT, room.getSnapshot(), 12_000);
+  assert.ok(started && started.type === "skill_started");
+  assert.equal(started.skill, "breath");
+  assert.equal(started.windupEndsAtMs, 13_000);
+  assert.equal(started.effectEndsAtMs, 13_300);
+  assert.deepEqual(started.aim, { x: 0, y: 0, z: 1 });
+  assert.equal(started.range, 80);
+
+  actors.tick(room.getSnapshot(), 12_900);
+  assert.equal(actorOf(actors, "b").hp, 100);
+
+  const outcome = actors.tick(room.getSnapshot(), 13_000);
+  const hit = actorOf(actors, "b");
+  assert.equal(hit.hp, 40);
+  assert.equal(hit.burnUntilMs, 16_000);
+  assert.equal(outcome.skillHits, 1);
+  assert.equal(actorOf(actors, "c").hp, 100);
+  assert.equal(actorOf(actors, "c").burnUntilMs, 0);
+
+  let now = 13_000;
+  for (let frame = 0; frame < 30; frame += 1) {
+    now += 1000 / 30;
+    actors.tick(room.getSnapshot(), now);
+  }
+  const burning = actorOf(actors, "b");
+  assert.ok(burning.hp < 40);
+  assert.ok(burning.hp > 0);
+
+  actors.tick(room.getSnapshot(), 16_100);
+  assert.equal(actorOf(actors, "b").burnUntilMs, 0);
+});
+
+test("灼烧持续伤害可击倒守卫并计入本 tick 击杀", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    breath: {
+      ...DEFAULT_COMBAT.breath,
+      range: 80,
+      windupMs: 500,
+      beamDurationMs: 300,
+      damagePerSec: 60,
+      burnDurationMs: 2_000,
+      burnDps: 60,
+    },
+  };
+  const { room, actors } = createFight(config);
+  const started = actors.applySkill("a", BREATH_EVENT, room.getSnapshot(), 12_000);
+  assert.ok(started && started.type === "skill_started");
+
+  let now = 12_500;
+  const impact = actors.tick(room.getSnapshot(), now);
+  assert.equal(impact.skillHits, 1);
+  assert.ok(actorOf(actors, "b").hp > 0);
+
+  let killed: string[] = [];
+  for (let frame = 0; frame < 90; frame += 1) {
+    now += 1000 / 30;
+    const outcome = actors.tick(room.getSnapshot(), now);
+    if (outcome.killedGuards.includes("b")) killed = outcome.killedGuards;
+  }
+  assert.equal(actorOf(actors, "b").hp, 0);
+  assert.deepEqual(killed, ["b"]);
+});
+
+test("Boss 跨过 60% 与 30% 血量时由服务端切换阶段并缩短前摇", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    bossHp: 900,
+    weapons: {
+      ...DEFAULT_COMBAT.weapons,
+      pistol: { ...DEFAULT_COMBAT.weapons.pistol!, damage: 10 },
+    },
+  };
+  const { room, actors } = createFight(config);
+  assert.equal(actorOf(actors, "a").maxHp, 100);
+
+  const phases: number[] = [];
+  let now = 11_000;
+  let sequence = 0;
+  for (let shot = 0; shot < 7; shot += 1) {
+    actors.applyInput("b", input(++sequence, { x: 0, z: 0 }, INPUT_BUTTON.FIRE), now);
+    const outcome = actors.tick(room.getSnapshot(), now);
+    for (const event of outcome.events) {
+      if (event.type === "boss_phase_changed") phases.push(event.phase);
+    }
+    now += 210;
+  }
+  assert.equal(actorOf(actors, "a").hp, 30);
+  assert.deepEqual(phases, [2, 3]);
+
+  const started = actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), now);
+  assert.ok(started && started.type === "skill_started");
+  // 狂暴阶段前摇按 0.85 缩短
+  assert.equal(
+    started.windupEndsAtMs - started.startedAtMs,
+    Math.round(DEFAULT_COMBAT.stomp.windupMs * 0.85),
+  );
+});
+
+test("同一时间只允许一个技能前摇，冷却期间拒绝再次施放", () => {
+  const { room, actors } = createFight();
+  assert.ok(actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 12_000));
+  assert.equal(actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 12_100), null);
+  assert.equal(actors.applySkill("a", BREATH_EVENT, room.getSnapshot(), 12_100), null);
 });
 

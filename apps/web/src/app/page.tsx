@@ -10,7 +10,8 @@ import type {
   RoundEndedEvent,
 } from "./game-network";
 import { GameScene } from "./game-scene";
-import type { ShotTracerState, StompWarningState } from "./game-scene";
+import type { BreathWarningState, ShotTracerState, StompWarningState } from "./game-scene";
+import { gameAudio } from "./audio";
 
 const STATUS_TEXT: Record<ConnectionStatus, string> = {
   connecting: "连接中",
@@ -47,6 +48,8 @@ export default function Home() {
   const localPosition = useRef<Vec3 | null>(null);
   const shotId = useRef(0);
   const stompId = useRef(0);
+  const breathId = useRef(0);
+  const previousHp = useRef(0);
   const playerIdRef = useRef("");
   const [playerId, setPlayerId] = useState("");
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
@@ -56,7 +59,8 @@ export default function Home() {
   const [serverNow, setServerNow] = useState(0);
   const [shots, setShots] = useState<ShotTracerState[]>([]);
   const [stomp, setStomp] = useState<StompWarningState | null>(null);
-  const [stompReadyAtMs, setStompReadyAtMs] = useState(0);
+  const [breath, setBreath] = useState<BreathWarningState | null>(null);
+  const [skillCooldowns, setSkillCooldowns] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<{ text: string; receivedAt: number } | null>(null);
   const [roundSummary, setRoundSummary] = useState<RoundEndedEvent | null>(null);
   const [hitMarkerAt, setHitMarkerAt] = useState(0);
@@ -88,11 +92,22 @@ export default function Home() {
               ? null
               : previous,
           );
+          setBreath((previous) =>
+            previous &&
+            performance.now() - previous.startedAt > previous.windupMs + previous.effectMs + 80
+              ? null
+              : previous,
+          );
           setNotice((previous) =>
             previous && performance.now() - previous.receivedAt > NOTICE_LIFETIME_MS
               ? null
               : previous,
           );
+          const local = event.actors.find((actor) => actor.playerId === playerIdRef.current);
+          if (local) {
+            if (previousHp.current > 0 && local.hp <= 0) gameAudio.down();
+            previousHp.current = local.hp;
+          }
           if (event.room.phase === "FIGHTING") {
             setRoundSummary((previous) => (previous ? null : previous));
           }
@@ -103,19 +118,46 @@ export default function Home() {
             ...previous.filter((shot) => shot.receivedAt >= receivedAt - TRACER_LIFETIME_MS),
             { id: ++shotId.current, from: event.from, to: event.to, receivedAt },
           ]);
-          if (event.playerId === playerIdRef.current && event.hitPlayerId) {
-            setHitMarkerAt(receivedAt);
+          if (event.playerId === playerIdRef.current) {
+            gameAudio.shot();
+            if (event.hitPlayerId) {
+              setHitMarkerAt(receivedAt);
+              gameAudio.hit();
+            }
           }
         },
         onSkillStarted: (event) => {
-          setStompReadyAtMs(event.cooldownEndsAtMs);
+          setSkillCooldowns((previous) => ({
+            ...previous,
+            [event.skill]: event.cooldownEndsAtMs,
+          }));
+          const startedAt = performance.now();
           if (event.skill === "stomp") {
             setStomp({
               id: ++stompId.current,
-              startedAt: performance.now(),
+              startedAt,
               durationMs: Math.max(0, event.windupEndsAtMs - event.startedAtMs),
             });
+            gameAudio.stomp();
+          } else if (event.skill === "breath") {
+            setBreath({
+              id: ++breathId.current,
+              origin: event.origin,
+              direction: event.aim,
+              startedAt,
+              windupMs: Math.max(0, event.windupEndsAtMs - event.startedAtMs),
+              effectMs: Math.max(0, event.effectEndsAtMs - event.windupEndsAtMs),
+              range: event.range ?? 45,
+            });
+            gameAudio.breath();
           }
+        },
+        onBossPhaseChanged: (event) => {
+          setNotice({
+            text: `Boss 进入第 ${event.phase} 阶段`,
+            receivedAt: performance.now(),
+          });
+          gameAudio.phase();
         },
         onInteractResolved: (event: InteractResolvedEvent) => {
           const text = event.accepted
@@ -127,6 +169,7 @@ export default function Home() {
         },
         onRoundEnded: (event: RoundEndedEvent) => {
           setRoundSummary(event);
+          gameAudio.roundEnd();
         },
         onStatus: (nextStatus, message) => {
           setStatus(nextStatus);
@@ -162,7 +205,19 @@ export default function Home() {
     localPlayer && !localPlayer.alive && localPlayer.respawnAtMs !== null
       ? Math.max(0, Math.ceil((localPlayer.respawnAtMs - serverNow) / 1000))
       : null;
-  const stompRemaining = Math.max(0, Math.ceil((stompReadyAtMs - serverNow) / 1000));
+  const stompRemaining = Math.max(
+    0,
+    Math.ceil(((skillCooldowns.stomp ?? 0) - serverNow) / 1000),
+  );
+  const breathRemaining = Math.max(
+    0,
+    Math.ceil(((skillCooldowns.breath ?? 0) - serverNow) / 1000),
+  );
+  const bossPhase = bossActor?.bossPhase ?? 1;
+  const burningSeconds =
+    localActor && localActor.burnUntilMs > serverNow
+      ? Math.max(0, Math.ceil((localActor.burnUntilMs - serverNow) / 1000))
+      : null;
   const isBoss = localPlayer?.role === "boss";
   const interactTarget = isBoss ? null : findInteractable(localActor?.position ?? null);
   const showSummary = roundSummary !== null && room !== null && room.phase !== "FIGHTING";
@@ -185,6 +240,7 @@ export default function Home() {
         look={look}
         shots={shots}
         stomp={stomp}
+        breath={breath}
       />
 
       {!isBoss && <div className={`crosshair ${hitMarker ? "hit" : ""}`} aria-hidden="true" />}
@@ -224,7 +280,7 @@ export default function Home() {
 
       <header className="top-hud">
         <div>
-          <p className="eyebrow">BOOMTOWN · 双人战斗切片</p>
+          <p className="eyebrow">BOOMTOWN · 小镇初步成型</p>
           <h1>怪兽小镇大作战</h1>
         </div>
         <div className={`status-pill ${status}`} data-testid="connection-status">
@@ -236,7 +292,13 @@ export default function Home() {
       {bossActor && (
         <section className="boss-hud" aria-label="Boss 状态">
           <div className="boss-heading">
-            <span>BOSS · {bossActor.playerId.slice(0, 8)}</span>
+            <span>
+              BOSS · {bossActor.playerId.slice(0, 8)} · 第{" "}
+              <b data-testid="boss-phase" data-phase={bossPhase}>
+                {bossPhase}
+              </b>{" "}
+              阶段
+            </span>
             <strong data-testid="boss-hp" data-hp={bossActor.hp}>
               {Math.ceil(bossActor.hp).toLocaleString()} /{" "}
               {Math.ceil(bossActor.maxHp).toLocaleString()}
@@ -310,12 +372,20 @@ export default function Home() {
 
         {isBoss ? (
           <span data-testid="skill-status">
-            Q 践踏：{stompRemaining > 0 ? `冷却 ${stompRemaining}s` : "就绪"}
+            <kbd>Q</kbd> 践踏：{stompRemaining > 0 ? `冷却 ${stompRemaining}s` : "就绪"}
+            {" · "}
+            <kbd>F</kbd> 喷射：{breathRemaining > 0 ? `冷却 ${breathRemaining}s` : "就绪"}
           </span>
         ) : (
           <span data-testid="local-ammo" data-magazine={localActor?.magazine ?? ""}>
             {localActor ? `${localActor.weaponName} · ${localActor.magazine} / ${localActor.reserve ?? "∞"}` : "武器等待快照"}
             {localActor && localActor.reloadingUntilMs > serverNow ? " · 换弹中" : ""}
+          </span>
+        )}
+
+        {burningSeconds !== null && (
+          <span className="burn-status" data-testid="burn-status">
+            灼烧中 · {burningSeconds}s
           </span>
         )}
 
@@ -360,6 +430,7 @@ export default function Home() {
         <span><kbd>E</kbd> 拾取 / 补给</span>
         <span><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd> 切枪</span>
         <span><kbd>Q</kbd> 践踏（Boss）</span>
+        <span><kbd>F</kbd> 喷射（Boss）</span>
         <span>点击画面锁定视角</span>
       </footer>
 

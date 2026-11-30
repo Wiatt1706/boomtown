@@ -46,6 +46,17 @@ export interface StompWarningState {
   durationMs: number;
 }
 
+export interface BreathWarningState {
+  id: number;
+  origin: Vec3;
+  direction: Vec3;
+  /** 客户端收到事件的 performance.now */
+  startedAt: number;
+  windupMs: number;
+  effectMs: number;
+  range: number;
+}
+
 interface GameSceneProps {
   actors: ActorSnapshot[];
   room: RoomSnapshot | null;
@@ -53,6 +64,7 @@ interface GameSceneProps {
   look: LookRef;
   shots: ShotTracerState[];
   stomp: StompWarningState | null;
+  breath: BreathWarningState | null;
 }
 
 export function GameScene({
@@ -62,6 +74,7 @@ export function GameScene({
   look,
   shots,
   stomp,
+  breath,
 }: GameSceneProps) {
   const localActor = actors.find((actor) => actor.playerId === localPlayerId);
   const bossActor = room?.bossId
@@ -114,6 +127,9 @@ export function GameScene({
             </mesh>
           </group>
         ))}
+        {TOWN_SQUARE.world.props.map((prop, index) => (
+          <PropMesh key={`${prop.kind}-${index}`} kind={prop.kind} position={prop.position} />
+        ))}
         {actors.map((actor) => {
           const player = room?.players.find((candidate) => candidate.id === actor.playerId);
           return (
@@ -138,6 +154,7 @@ export function GameScene({
             durationMs={stomp.durationMs}
           />
         )}
+        {breath && <BreathEffect key={breath.id} state={breath} />}
       </Canvas>
     </div>
   );
@@ -233,6 +250,153 @@ function StompWarning({
   );
 }
 
+function PropMesh({
+  kind,
+  position,
+}: {
+  kind: string;
+  position: Vec3;
+}) {
+  return (
+    <group position={[position.x, position.y, position.z]}>
+      {kind === "fountain" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.35, 0]}>
+            <cylinderGeometry args={[2.1, 2.4, 0.7, 24]} />
+            <meshStandardMaterial color="#c9c1ae" roughness={0.9} />
+          </mesh>
+          <mesh position={[0, 0.62, 0]}>
+            <cylinderGeometry args={[1.8, 1.8, 0.24, 24]} />
+            <meshStandardMaterial color="#7fc3d6" roughness={0.25} metalness={0.1} />
+          </mesh>
+          <mesh castShadow position={[0, 1.25, 0]}>
+            <cylinderGeometry args={[0.28, 0.4, 1.2, 12]} />
+            <meshStandardMaterial color="#d8d1bf" roughness={0.8} />
+          </mesh>
+        </>
+      )}
+      {kind === "bench" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.45, 0]}>
+            <boxGeometry args={[2.4, 0.16, 0.72]} />
+            <meshStandardMaterial color="#b8835a" roughness={0.85} />
+          </mesh>
+          <mesh castShadow position={[0, 0.82, -0.3]}>
+            <boxGeometry args={[2.4, 0.5, 0.12]} />
+            <meshStandardMaterial color="#a5744d" roughness={0.85} />
+          </mesh>
+          <mesh position={[-1, 0.22, 0]}>
+            <boxGeometry args={[0.16, 0.45, 0.6]} />
+            <meshStandardMaterial color="#77604a" />
+          </mesh>
+          <mesh position={[1, 0.22, 0]}>
+            <boxGeometry args={[0.16, 0.45, 0.6]} />
+            <meshStandardMaterial color="#77604a" />
+          </mesh>
+        </>
+      )}
+      {kind === "crate" && (
+        <mesh castShadow receiveShadow position={[0, 0.45, 0]}>
+          <boxGeometry args={[0.9, 0.9, 0.9]} />
+          <meshStandardMaterial color="#c99a63" roughness={0.9} />
+        </mesh>
+      )}
+      {kind === "lamp" && (
+        <>
+          <mesh castShadow position={[0, 1.8, 0]}>
+            <cylinderGeometry args={[0.09, 0.13, 3.6, 10]} />
+            <meshStandardMaterial color="#4d5a5e" />
+          </mesh>
+          <mesh position={[0, 3.72, 0]}>
+            <sphereGeometry args={[0.32, 12, 10]} />
+            <meshStandardMaterial color="#ffe9a8" emissive="#ffcf6a" emissiveIntensity={0.7} />
+          </mesh>
+        </>
+      )}
+      {kind === "tree" && (
+        <>
+          <mesh castShadow position={[0, 1.1, 0]}>
+            <cylinderGeometry args={[0.22, 0.32, 2.2, 10]} />
+            <meshStandardMaterial color="#8a6544" roughness={0.95} />
+          </mesh>
+          <mesh castShadow position={[0, 2.9, 0]}>
+            <sphereGeometry args={[1.35, 14, 12]} />
+            <meshStandardMaterial color="#6faa63" roughness={0.9} />
+          </mesh>
+        </>
+      )}
+      {kind === "flowerbox" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.3, 0]}>
+            <boxGeometry args={[1.6, 0.6, 0.6]} />
+            <meshStandardMaterial color="#b98a62" roughness={0.9} />
+          </mesh>
+          <mesh position={[0, 0.68, 0]}>
+            <sphereGeometry args={[0.42, 10, 8]} />
+            <meshStandardMaterial color="#e7779b" roughness={0.8} />
+          </mesh>
+        </>
+      )}
+      {!["fountain", "bench", "crate", "lamp", "tree", "flowerbox"].includes(kind) && (
+        <mesh castShadow receiveShadow position={[0, 0.4, 0]}>
+          <boxGeometry args={[1, 0.8, 1]} />
+          <meshStandardMaterial color="#c2b79b" roughness={0.9} />
+        </mesh>
+      )}
+    </group>
+  );
+}
+
+function BreathEffect({ state }: { state: BreathWarningState }) {
+  const ground = useRef<THREE.Mesh>(null);
+  const beam = useRef<THREE.Mesh>(null);
+  const yaw = Math.atan2(state.direction.x, state.direction.z);
+  const width = 3.2;
+
+  useFrame(() => {
+    const elapsed = performance.now() - state.startedAt;
+    const windup = Math.max(1, state.windupMs);
+    const progress = Math.min(1, Math.max(0, elapsed / windup));
+    if (ground.current) {
+      const material = ground.current.material as THREE.MeshBasicMaterial;
+      material.opacity = 0.16 + progress * 0.42 + Math.sin(elapsed / 70) * 0.04;
+    }
+    if (beam.current) {
+      const firing = elapsed >= state.windupMs && elapsed <= state.windupMs + state.effectMs;
+      beam.current.visible = firing;
+      if (firing) {
+        const t = (elapsed - state.windupMs) / Math.max(1, state.effectMs);
+        const material = beam.current.material as THREE.MeshBasicMaterial;
+        material.opacity = 0.85 * (1 - t * 0.6);
+        beam.current.scale.set(1 + t * 0.4, 1 + t * 0.4, 1);
+      }
+    }
+  });
+
+  return (
+    <group position={[state.origin.x, 0, state.origin.z]} rotation={[0, yaw, 0]}>
+      <mesh
+        ref={ground}
+        position={[0, 0.07, state.range / 2]}
+        rotation={[-Math.PI / 2, 0, 0]}
+      >
+        <planeGeometry args={[width, state.range]} />
+        <meshBasicMaterial
+          color="#ff5a3c"
+          transparent
+          opacity={0.28}
+          depthWrite={false}
+          side={THREE.DoubleSide}
+        />
+      </mesh>
+      <mesh ref={beam} position={[0, 2.4, state.range / 2]} visible={false}>
+        <boxGeometry args={[1.4, 1.4, state.range]} />
+        <meshBasicMaterial color="#ffd36b" transparent opacity={0.85} depthWrite={false} />
+      </mesh>
+    </group>
+  );
+}
+
 function ActorMesh({
   actor,
   role,
@@ -265,13 +429,22 @@ function ActorMesh({
   });
 
   const isBoss = role === "boss";
-  const color = isBoss ? "#cf6357" : isLocal ? "#f5bf4f" : "#4f82c3";
+  const bossPhaseColor = ["#cf6357", "#e08a3f", "#f2c14e"][
+    Math.min(2, Math.max(0, actor.bossPhase - 1))
+  ];
+  const color = isBoss ? bossPhaseColor : isLocal ? "#f5bf4f" : "#4f82c3";
   return (
     <group
       ref={group}
       position={[actor.position.x, actor.position.y, actor.position.z]}
       visible={connected}
     >
+      {actor.burnUntilMs > 0 && (
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]}>
+          <ringGeometry args={[isBoss ? 2.3 : 0.8, isBoss ? 2.7 : 1.05, 32]} />
+          <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
+        </mesh>
+      )}
       {isLocal && (
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]}>
           <ringGeometry args={[isBoss ? 2.2 : 0.75, isBoss ? 2.5 : 0.95, 32]} />

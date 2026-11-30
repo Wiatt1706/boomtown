@@ -313,26 +313,26 @@ M0 期间我方可继续输出：**M0 周计划任务卡、协议事件表草案
 
 | 工作流 | V3.0 设计依据 | 当前代码 / 内容锚点 | 当前状态与下一缺口 |
 |---|---|---|---|
-| W1 共享协议与网络参数 | §10、§14.6 | [`packages/shared/src/protocol.ts`](../packages/shared/src/protocol.ts)、[`packages/shared/src/index.ts`](../packages/shared/src/index.ts) | **V3 契约已实现**：协议版本升级为 2，快照支持六态与通用阶段时间；已加入阶段变更、主动退出和特殊结算原因，设备指纹改为可选，回合开始不再允许空 Boss。 |
+| W1 共享协议与网络参数 | §10、§14.6 | [`packages/shared/src/protocol.ts`](../packages/shared/src/protocol.ts)、[`packages/shared/src/index.ts`](../packages/shared/src/index.ts) | **V3 契约已实现**：协议版本升级为 3，快照支持六态与通用阶段时间；`ActorSnapshot` 新增 `bossPhase` 与 `burnUntilMs`，`skill_started` 增加技能起点/效果结束时间/作用距离，并新增 `boss_phase_changed` 事件。已加入阶段变更、主动退出和特殊结算原因，设备指纹改为可选，回合开始不再允许空 Boss。 |
 | W2 永久房间与无限回合 | §2 | [`apps/game-server/src/room.ts`](../apps/game-server/src/room.ts)、[`apps/game-server/src/room.test.ts`](../apps/game-server/src/room.test.ts) | **V3 规则已实现**：首次 10 秒准备、2 人开战、公平队列、候选等待与恢复、无限复活、Boss 主动退出/超时的一次性特殊结算均已落地；`APPLYING_SCENE` 当前仅是无待更新场景的空转换，真实场景版本接入仍未实现。 |
 | W3 加入、退出、满员与重连 | §3 | [`apps/game-server/src/connection-manager.ts`](../apps/game-server/src/connection-manager.ts)、[`apps/game-server/src/room.ts`](../apps/game-server/src/room.ts)、[`apps/web/src/app/game-network.ts`](../apps/web/src/app/game-network.ts) | **移动切片已接通**：容量、重复连接、30 秒席位保留、Token 原值校验与轮换、主动退出和 Boss 特殊离场已接通；浏览器使用 `sessionStorage` 保存身份，刷新后恢复原玩家与 Actor 位置已通过双客户端实测。排队/观战、白名单和 IP 辅助风控未完成，IP 不作为玩家身份。 |
-| W4 权威同步与战斗判定 | §7～§10 | [`apps/game-server/src/actor-manager.ts`](../apps/game-server/src/actor-manager.ts)、[`apps/game-server/src/server.ts`](../apps/game-server/src/server.ts)、[`apps/web/src/app/game-network.ts`](../apps/web/src/app/game-network.ts)、[`apps/web/src/app/game-scene.tsx`](../apps/web/src/app/game-scene.tsx) | **双人战斗闭环已验收**：geckos.io、30Hz 权威 Tick、15Hz 快照、移动/碰撞、输入序列、服务端射速与弹匣/备弹/换弹、建筑遮挡命中、Boss 扣血与一次性死亡结算、践踏蓄力时间轴与守卫复活均已接入；客户端第三人称瞄准、射击/切枪/换弹、弹道与践踏预警已接通。真实双客户端已验收射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活。无客户端预测/校正；喷射、导弹与小怪未实现。 |
-| W5 Boss、武器与动态平衡 | §2.6～§2.8、§7、§9 | [`content/boss.json`](../content/boss.json)、[`content/weapons.json`](../content/weapons.json)、[`apps/game-server/src/content.ts`](../apps/game-server/src/content.ts) | **补给与人数平衡已验收（2 人切片）**：pistol/smg/rifle 的伤害、射速、弹匣、备弹、换弹、射程与口径池驱动运行时战斗；守卫手枪出生，武器架 E 拾取、弹药箱按池补弹并受服务端距离/冷却校验；§2.7 回合开始时按守卫人数锁定 Boss 血量与践踏冷却。2 人切片把 `boss.baseHp` 临时定为 6000（系数 0.65 → 3900），单守卫手枪实测约 100 秒击破；扩展到 9 人前必须重新标定绝对血量。喷射/导弹/阶段/小怪与防拖沓未实现。 |
-| W6 World IR 与基础小镇 | §4、§16.1 | [`packages/world/src/index.ts`](../packages/world/src/index.ts)、[`packages/world/src/town-square.json`](../packages/world/src/town-square.json) | **基础移动场景已接通**：同一份 80×80 小镇数据驱动服务端边界/建筑碰撞和浏览器 R3F 渲染，双方使用一致 XZ 米制坐标；可进入建筑、楼梯、屋顶、攀爬和三层路线均未实现或验收。 |
+| W4 权威同步与战斗判定 | §7～§10 | [`apps/game-server/src/actor-manager.ts`](../apps/game-server/src/actor-manager.ts)、[`apps/game-server/src/server.ts`](../apps/game-server/src/server.ts)、[`apps/web/src/app/game-network.ts`](../apps/web/src/app/game-network.ts)、[`apps/web/src/app/game-scene.tsx`](../apps/web/src/app/game-scene.tsx) | **战斗闭环已验收**：geckos.io、30Hz 权威 Tick、15Hz 快照、移动/碰撞、输入序列、服务端射速与弹匣/备弹/换弹、建筑遮挡命中、Boss 扣血与一次性死亡结算、践踏蓄力时间轴与守卫复活均已接入；客户端第三人称瞄准、射击/切枪/换弹、弹道与践踏预警已接通。真实双客户端已验收射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活。本轮新增 Boss 喷射（方向锁定、直线命中、灼烧 DoT）与阶段切换，并已用三客户端验收喷射命中与二阶段。无客户端预测/校正；导弹与小怪未实现。 |
+| W5 Boss、武器与动态平衡 | §2.6～§2.8、§7、§9 | [`content/boss.json`](../content/boss.json)、[`content/weapons.json`](../content/weapons.json)、[`apps/game-server/src/content.ts`](../apps/game-server/src/content.ts) | **补给、人数平衡、喷射与阶段已实现（3 客户端已验收）**：pistol/smg/rifle 的伤害、射速、弹匣、备弹、换弹、射程与口径池驱动运行时战斗；守卫手枪出生，武器架 E 拾取、弹药箱按池补弹并受服务端距离/冷却校验；回合开始时按守卫人数锁定 Boss 血量与技能冷却，总血量按「每名守卫 4000」线性缩放（9 人基准 `baseHp=36000`，1 名守卫 = 1/9）。Boss 喷射为服务端权威方向锁定 + 直线命中 + 灼烧 DoT；血量跨 60%/30% 切换阶段，影响技能冷却、移速、伤害与预警时长。真实三客户端已验收第 2 阶段与喷射灼烧；9 名守卫同局的绝对血量仍未真实验收，导弹/小怪/防拖沓未实现。 |
+| W6 World IR 与基础小镇 | §4、§16.1 | [`packages/world/src/index.ts`](../packages/world/src/index.ts)、[`packages/world/src/town-square.json`](../packages/world/src/town-square.json) | **基础移动场景已接通**：同一份 80×80 小镇数据驱动服务端边界/建筑碰撞和浏览器 R3F 渲染，双方使用一致 XZ 米制坐标；本轮补齐 9 个守卫出生点、5 个弹药箱、4 个武器架与喷泉/长椅/路灯/树木/花箱等程序化道具渲染。可进入建筑、楼梯、屋顶、攀爬和三层路线均未实现或验收。 |
 | W7 编辑器与场景热更新 | §11、§12 | [`packages/world/src/index.ts`](../packages/world/src/index.ts) | **骨架，排序后置**：基础保存校验存在，但卡墙、连通性、落点、版本队列、间隙切换和回滚未完成；先完成可玩闭环，再开发编辑器，不创建占位面板。 |
 | W8 卡通渲染与资产管线 | §5、§6 | [`apps/web/src/app/game-scene.tsx`](../apps/web/src/app/game-scene.tsx)、[`packages/world/src/index.ts`](../packages/world/src/index.ts) | **最小场景骨架**：R3F 已渲染小镇、建筑、守卫/Boss 和本地选中环，并对权威位置做插值；Toon 材质、描边、HDRI、统一资产接口、资产元数据和真实第三方资产验证未实现，不预设 Polyfork 能力已经可用。 |
-| W9 HUD、反馈与新手引导 | §13 | [`apps/web/src/app/page.tsx`](../apps/web/src/app/page.tsx)、[`apps/web/src/app/globals.css`](../apps/web/src/app/globals.css) | **战斗 HUD 与回合结算已验收**：连接/重连、六态、在线人数、角色、坐标、Boss 血条、本地血量、武器/弹药、换弹、复活倒计时、践踏冷却，以及命中准星反馈、结算面板（存活/击倒/技能命中）与间隙倒计时已实现，并在真实双端验收中确认可见。综合积分权重、下一任 Boss 候选展示、击倒动画和完整新手引导未实现。 |
-| W10 测试与真实可玩验收 | §15～§17 | [`apps/game-server/src/actor-manager.test.ts`](../apps/game-server/src/actor-manager.test.ts)、[`apps/game-server/src/server.test.ts`](../apps/game-server/src/server.test.ts)、[`tools/acceptance`](../tools/acceptance) | **移动与战斗均已验收**：44 个领域/协议/Actor/网络测试通过；真实双客户端验收覆盖移动互见、刷新重连、射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活。脚本见 [`movement-two-client.mjs`](../tools/acceptance/movement-two-client.mjs) 与 [`combat-two-client.mjs`](../tools/acceptance/combat-two-client.mjs)。性能、弱网与 10 人验收未做。 |
+| W9 HUD、反馈与新手引导 | §13 | [`apps/web/src/app/page.tsx`](../apps/web/src/app/page.tsx)、[`apps/web/src/app/globals.css`](../apps/web/src/app/globals.css)、[`apps/web/src/app/audio.ts`](../apps/web/src/app/audio.ts) | **战斗 HUD 与回合结算已验收**：连接/重连、六态、在线人数、角色、坐标、Boss 血条与阶段、本地血量、武器/弹药、换弹、复活倒计时、践踏/喷射双技能冷却、灼烧状态、命中准星反馈、结算面板与间隙倒计时已实现。本轮新增地面喷射预警/光束、Boss 阶段配色、WebAudio 合成音效（射击/命中/践踏/喷射/阶段/倒下/结算）。综合积分权重、下一任 Boss 候选展示、击倒动画和完整新手引导未实现。 |
+| W10 测试与真实可玩验收 | §15～§17 | [`apps/game-server/src/actor-manager.test.ts`](../apps/game-server/src/actor-manager.test.ts)、[`apps/game-server/src/server.test.ts`](../apps/game-server/src/server.test.ts)、[`tools/acceptance`](../tools/acceptance) | **移动、战斗与 M2 初步成型均已验收**：49 个领域/协议/Actor/网络测试通过；真实双客户端覆盖移动互见、刷新重连、射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活；真实三客户端覆盖 1 Boss + 2 守卫、二阶段切换、喷射命中与灼烧。脚本见 [`movement-two-client.mjs`](../tools/acceptance/movement-two-client.mjs)、[`combat-two-client.mjs`](../tools/acceptance/combat-two-client.mjs) 与 [`m2-multi-client.mjs`](../tools/acceptance/m2-multi-client.mjs)。性能、弱网与 10 人验收未做。 |
 
 ### 11.2 模块到阶段的反向索引
 
 | 模块 | 主要责任 | V3.0 落地顺序 |
 |---|---|---|
 | [`@boomtown/shared`](../packages/shared/src/index.ts) | 协议、共享常量、Zod 类型与配置契约 | **P0 前置已完成**：六态房间、匿名会话和回合事件契约已供客户端/服务端共同使用 |
-| [`@boomtown/game-server`](../apps/game-server/src/index.ts) | 长期运行的权威房间、回合、战斗与同步服务 | **P0 关键路径**：V3 房间、双人移动与双人战斗闭环已验收 → 10 人扩展、性能与弱网验收（下一步） |
-| [`@boomtown/world`](../packages/world/src/index.ts) | 世界 IR、玩法层、地图校验和后续场景版本 | **P0 地图先行**：基础地图和碰撞优先；编辑器与热更新在可玩闭环后 |
-| [`@boomtown/web`](../apps/web/src/app/page.tsx) | three.js 客户端、角色控制、预测插值和 HUD | **P0 关键路径**：场景、角色/相机、战斗反馈与真实双人联机已验收（权威快照插值，无客户端预测）→ 资产与表现力提升；不先做完整编辑器 |
-| [`content`](../content/boss.json)、[`town-square.json`](../packages/world/src/town-square.json) | Boss、3～4 把 P0 武器、共享地图与游戏参数 | **P0 数据驱动**：共享地图、Boss 参数与三把枪已由运行时消费并通过双端战斗验收；2 人切片血量为临时标定，主题变体和武器池扩展进入 P1 |
+| [`@boomtown/game-server`](../apps/game-server/src/index.ts) | 长期运行的权威房间、回合、战斗与同步服务 | **P0 关键路径**：V3 房间、双人移动与双人战斗闭环已验收 → Boss 喷射与阶段已接入，3 客户端已验收 → 10 人扩展、性能与弱网验收（下一步） |
+| [`@boomtown/world`](../packages/world/src/index.ts) | 世界 IR、玩法层、地图校验和后续场景版本 | **P0 地图先行**：基础地图和碰撞优先；9 个守卫出生点与程序化道具已补齐；编辑器与热更新在可玩闭环后 |
+| [`@boomtown/web`](../apps/web/src/app/page.tsx) | three.js 客户端、角色控制、预测插值和 HUD | **P0 关键路径**：场景、角色/相机、战斗反馈、喷射预警与真实多端联机已验收（权威快照插值，无客户端预测）→ 资产与表现力提升；不先做完整编辑器 |
+| [`content`](../content/boss.json)、[`town-square.json`](../packages/world/src/town-square.json) | Boss、3～4 把 P0 武器、共享地图与游戏参数 | **P0 数据驱动**：共享地图、Boss 参数与三把枪已由运行时消费并通过真实多端战斗验收；血量已按每名守卫 4000 线性重标定（9 人基准 36000），9 人同局仍需实测 |
 
 ### 11.3 已确认基线与待确认项
 
@@ -366,5 +366,15 @@ M0 期间我方可继续输出：**M0 周计划任务卡、协议事件表草案
 - **击倒与复活**：新 Boss 靠近守卫到 `z=18.04` 后释放践踏，守卫 `100 → 0`，HUD 显示「已倒下 · 3s 后复活」，随后自动复活并恢复 `100` 血。
 - **修复的阻断问题**：`content/boss.json` 的瞬发技能缺少 `windupMs` 导致内容校验失败；客户端同一通道重复 `join` 收到 `already_joined` 后被误判为致命错误并停止输入。
 - **边界**：TTK 约 100 秒为单守卫持手枪的实测值，含验收脚本换弹节奏影响；未验证 30Hz 持续吞吐、60FPS、弱网、10 人同局、喷射/导弹技能与真实积分结算。
+
+### 11.6 M2 初步成型验收（2026-11-30）
+
+- **环境**：独立实时服务 + Next.js 生产构建；同一 Edge 进程三个标签页，真实鼠标/键盘经 CDP 派发，不使用网络 mock。验收前重启实时服务获得干净房间。
+- **三客户端组局**：三名玩家进入同一房间，最终形成 `3 Actor`、`1 Boss + 2 守卫`；第 3 名玩家在首个 10 秒准备期结束后进入，因此本回合 Boss 血量按 1 名守卫锁定为 `4000`（设计上按回合开始时的守卫数锁定）。
+- **二阶段切换**：守卫真实开火，Boss 血量从 `4000` 降到 `2334`（约 58%）时，服务端广播 `boss_phase_changed`，双方 HUD 的 `boss-phase` 变为 `2`。
+- **喷射命中**：第 2 名守卫横向移动到 `x=0.4` 后跑到 `z=-26.2`，Boss 使用 `F` 喷射，守卫血量 `100 → 31` 并出现「灼烧中 · 3s」；Boss HUD 显示「F 喷射：冷却 15s」。
+- **自动化回归**：49/49 测试通过，shared、world、game-server、web 类型检查通过，Next.js 生产构建通过。
+- **验收边界**：同一浏览器进程的三个标签页，不是三台设备；Boss 血量因第 3 人晚加入按 1 名守卫锁定，3 守卫同回合的绝对血量、9 人同局、60FPS、100～200ms 延迟与丢包仍未验收；喷射/灼烧数值为初版，需实际试玩再调。
+- **证据位置**：详细记录见[`acceptance/2026-11-30-m2-initial.md`](./acceptance/2026-11-30-m2-initial.md)，可复现脚本为 [`tools/acceptance/m2-multi-client.mjs`](../tools/acceptance/m2-multi-client.mjs)。
 
 以下事项仍按 V3.0 §18 保持待确认，不在本轮擅自实现：**D08 实时服务器部署平台、D10 场景资源预加载策略**。它们不阻塞 2 人移动同步或基础地图开发；涉及部署与资源加载实现时再提出具体方案确认。

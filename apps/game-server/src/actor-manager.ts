@@ -16,7 +16,7 @@ import type {
 } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
 import { DEFAULT_COMBAT, P0_WEAPON_IDS } from "./content.js";
-import type { CombatConfig } from "./content.js";
+import type { BossPhaseConfig, CombatConfig } from "./content.js";
 
 export const MOVEMENT = {
   GUARD_SPEED_MPS: 6,
@@ -40,7 +40,12 @@ type InteractEvent = Extract<ClientEvent, { type: "interact" }>;
 type InteractResolved = Extract<ServerEvent, { type: "interact_resolved" }>;
 type ActorRole = RoomSnapshot["players"][number]["role"];
 
-/** §2.7 人数动态平衡：回合开始时锁定，中间人数线性插值。 */
+/**
+ * §2.7 人数动态平衡：回合开始时锁定。
+ * 总血量与守卫人数线性缩放，保证「每名守卫需要打掉的血量」恒定，
+ * 这样 1 人切片与 9 人局的 TTK 不会因为人数变化而失真。
+ * 1 名守卫 = 9 人基准的 1/9；9 名守卫 = 1.0。
+ */
 export interface RoundBalance {
   hpFactor: number;
   stompCooldownMult: number;
@@ -51,9 +56,7 @@ const BALANCE_TABLE: readonly {
   hpFactor: number;
   stompCooldownMult: number;
 }[] = [
-  { guards: 2, hpFactor: 0.65, stompCooldownMult: 1.25 },
-  { guards: 4, hpFactor: 0.8, stompCooldownMult: 1.15 },
-  { guards: 6, hpFactor: 0.9, stompCooldownMult: 1.08 },
+  { guards: 1, hpFactor: 1 / 9, stompCooldownMult: 1.25 },
   { guards: 9, hpFactor: 1, stompCooldownMult: 1 },
 ];
 
@@ -104,6 +107,15 @@ interface ActorState {
   stompReadyAtMs: number;
   stompCooldownMult: number;
   stompImpactAtMs: number | null;
+  breathReadyAtMs: number;
+  breathImpactAtMs: number | null;
+  breathEffectEndsAtMs: number;
+  breathDirection: Vec3 | null;
+  /** 当前 Boss 阶段（1~3）；守卫恒为 1。 */
+  bossPhase: number;
+  /** 灼烧：结束时间与每秒伤害；0 表示未灼烧。 */
+  burnUntilMs: number;
+  burnDps: number;
   input: InputEvent | null;
   lastInputAtMs: number;
 }
@@ -122,7 +134,7 @@ export interface CombatOutcome {
   killedGuards: string[];
   bossDefeated: boolean;
   /** 本 tick Boss 技能实际命中的守卫次数（用于回合结算） */
-  stompHits: number;
+  skillHits: number;
 }
 
 const SOLID_BOXES: SolidBox[] = TOWN_SQUARE.world.buildings.map((building) => {
@@ -260,24 +272,63 @@ export class ActorManager {
     const actor = this.actors.get(playerId);
     if (!actor || actor.role !== ROLE.BOSS || actor.hp <= 0) return null;
     if (room.phase !== ROOM_PHASE.FIGHTING || room.bossId !== playerId) return null;
-    if (event.skill !== BOSS_SKILL.STOMP) return null;
 
-    const { stomp } = this.config;
-    if (nowMs < actor.stompReadyAtMs || actor.stompImpactAtMs !== null) return null;
+    // 同一时间只允许一个技能前摇，避免客户端连续按键叠加时间轴。
+    if (actor.stompImpactAtMs !== null || actor.breathImpactAtMs !== null) {
+      return null;
+    }
 
-    const impactAtMs = nowMs + stomp.windupMs;
-    actor.stompReadyAtMs =
-      nowMs + Math.round(stomp.cooldownMs * actor.stompCooldownMult);
-    actor.stompImpactAtMs = impactAtMs;
-    return {
-      type: "skill_started",
-      casterId: playerId,
-      skill: event.skill,
-      startedAtMs: nowMs,
-      windupEndsAtMs: impactAtMs,
-      cooldownEndsAtMs: actor.stompReadyAtMs,
-      aim: event.aim,
-    };
+    const phase = this.phaseFor(actor);
+    const windupMult = phase.config.windupMult ?? 1;
+    const cooldownMult = phase.config.skillCooldownMult * actor.stompCooldownMult;
+    const origin: Vec3 = { ...actor.position };
+
+    if (event.skill === BOSS_SKILL.STOMP) {
+      const { stomp } = this.config;
+      if (nowMs < actor.stompReadyAtMs) return null;
+      const impactAtMs = nowMs + Math.round(stomp.windupMs * windupMult);
+      actor.stompReadyAtMs = nowMs + Math.round(stomp.cooldownMs * cooldownMult);
+      actor.stompImpactAtMs = impactAtMs;
+      return {
+        type: "skill_started",
+        casterId: playerId,
+        skill: event.skill,
+        startedAtMs: nowMs,
+        windupEndsAtMs: impactAtMs,
+        effectEndsAtMs: impactAtMs,
+        cooldownEndsAtMs: actor.stompReadyAtMs,
+        origin,
+        aim: event.aim,
+        range: stomp.radius,
+      };
+    }
+
+    if (event.skill === BOSS_SKILL.BREATH) {
+      const { breath } = this.config;
+      if (nowMs < actor.breathReadyAtMs) return null;
+      const direction = this.aimDirection(actor, event.aim);
+      const impactAtMs = nowMs + Math.round(breath.windupMs * windupMult);
+      const effectEndsAtMs = impactAtMs + breath.beamDurationMs;
+      actor.breathReadyAtMs = nowMs + Math.round(breath.cooldownMs * cooldownMult);
+      actor.breathImpactAtMs = impactAtMs;
+      actor.breathEffectEndsAtMs = effectEndsAtMs;
+      actor.breathDirection = direction;
+      return {
+        type: "skill_started",
+        casterId: playerId,
+        skill: event.skill,
+        startedAtMs: nowMs,
+        windupEndsAtMs: impactAtMs,
+        effectEndsAtMs,
+        cooldownEndsAtMs: actor.breathReadyAtMs,
+        origin,
+        aim: direction,
+        range: breath.range,
+      };
+    }
+
+    // 追踪导弹尚未实现
+    return null;
   }
 
   /** 弹药箱与武器架交互：由服务端校验距离、所属池与冷却。 */
@@ -418,6 +469,13 @@ export class ActorManager {
         stompReadyAtMs: 0,
         stompCooldownMult: 1,
         stompImpactAtMs: null,
+        breathReadyAtMs: 0,
+        breathImpactAtMs: null,
+        breathEffectEndsAtMs: 0,
+        breathDirection: null,
+        bossPhase: 1,
+        burnUntilMs: 0,
+        burnDps: 0,
         input: null,
         lastInputAtMs: 0,
       };
@@ -431,7 +489,7 @@ export class ActorManager {
       events: [],
       killedGuards: [],
       bossDefeated: false,
-      stompHits: 0,
+      skillHits: 0,
     };
     const dt = 1 / PROTOCOL.TICK_RATE;
     const players = new Map(room.players.map((player) => [player.id, player]));
@@ -452,6 +510,24 @@ export class ActorManager {
         this.finishReload(actor);
       }
 
+      // 灼烧按 tick 扣血；出生保护期间免疫，且不依赖玩家是否仍在发送输入。
+      if (actor.role === ROLE.GUARD) {
+        if (actor.burnUntilMs > 0 && nowMs >= actor.burnUntilMs) {
+          actor.burnUntilMs = 0;
+          actor.burnDps = 0;
+        }
+        if (actor.burnUntilMs > nowMs && player.protectedUntilMs <= nowMs) {
+          actor.hp = Math.max(0, actor.hp - actor.burnDps * dt);
+          if (actor.hp <= 0) {
+            actor.hp = 0;
+            actor.burnUntilMs = 0;
+            this.stop(actor);
+            outcome.killedGuards.push(actor.playerId);
+            continue;
+          }
+        }
+      }
+
       if (!actor.input || nowMs - actor.lastInputAtMs > MOVEMENT.INPUT_TIMEOUT_MS) {
         this.stop(actor);
         continue;
@@ -460,9 +536,11 @@ export class ActorManager {
       const isBoss = actor.role === ROLE.BOSS;
       const sprinting =
         !isBoss && (actor.input.buttons & INPUT_BUTTON.SPRINT) !== 0;
+      const phaseMoveMult = isBoss ? this.phaseFor(actor).config.moveSpeedMult : 1;
       const speed =
         (isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS) *
-        (sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1);
+        (sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1) *
+        phaseMoveMult;
       const radius = isBoss ? MOVEMENT.BOSS_RADIUS_M : MOVEMENT.GUARD_RADIUS_M;
       const nextX = this.clampToWorld(
         actor.position.x + actor.input.move.x * speed * dt,
@@ -508,6 +586,29 @@ export class ActorManager {
       this.resolveStomp(actor, room, players, nowMs, outcome);
     }
 
+    for (const actor of this.actors.values()) {
+      if (actor.breathImpactAtMs === null || nowMs < actor.breathImpactAtMs) continue;
+      actor.breathImpactAtMs = null;
+      if (room.phase !== ROOM_PHASE.FIGHTING || actor.hp <= 0) continue;
+      this.resolveBreath(actor, room, players, nowMs, outcome);
+    }
+
+    // 阶段切换由服务端按血量比例判定；只在阶段前进时广播一次。
+    const boss = this.bossActor(room);
+    if (boss && boss.hp > 0 && room.phase === ROOM_PHASE.FIGHTING) {
+      const nextPhase = this.phaseFor(boss).index;
+      if (nextPhase > boss.bossPhase) {
+        boss.bossPhase = nextPhase;
+        outcome.events.push({
+          type: "boss_phase_changed",
+          bossId: boss.playerId,
+          phase: nextPhase,
+          hpRatio: boss.maxHp > 0 ? boss.hp / boss.maxHp : 0,
+          atMs: nowMs,
+        });
+      }
+    }
+
     return outcome;
   }
 
@@ -530,6 +631,8 @@ export class ActorManager {
           magazine: ammo?.magazine ?? 0,
           reserve: ammo?.reserve ?? null,
           reloadingUntilMs: actor.reloadingUntilMs,
+          bossPhase: actor.role === ROLE.BOSS ? actor.bossPhase : 1,
+          burnUntilMs: actor.burnUntilMs > 0 ? actor.burnUntilMs : 0,
         };
       });
   }
@@ -613,6 +716,7 @@ export class ActorManager {
     outcome: CombatOutcome,
   ): void {
     const { stomp } = this.config;
+    const damageMult = this.phaseFor(boss).config.damageMult ?? 1;
     for (const target of this.actors.values()) {
       if (target.role !== ROLE.GUARD || target.hp <= 0) continue;
       const player = players.get(target.playerId);
@@ -627,16 +731,92 @@ export class ActorManager {
 
       const ratio = distance / stomp.radius;
       const damage = Math.round(
-        stomp.centerDamage + (stomp.edgeDamage - stomp.centerDamage) * ratio,
+        (stomp.centerDamage + (stomp.edgeDamage - stomp.centerDamage) * ratio) *
+          damageMult,
       );
       target.hp = Math.max(0, target.hp - damage);
-      outcome.stompHits += 1;
+      outcome.skillHits += 1;
       if (target.hp <= 0) {
         target.hp = 0;
         this.stop(target);
         outcome.killedGuards.push(target.playerId);
       }
     }
+  }
+
+  /** 喷射：方向已在前摇开始时锁定，命中视线内的守卫并附加灼烧。 */
+  private resolveBreath(
+    boss: ActorState,
+    _room: RoomSnapshot,
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+    outcome: CombatOutcome,
+  ): void {
+    const direction = boss.breathDirection;
+    if (!direction) return;
+    const { breath } = this.config;
+    const damageMult = this.phaseFor(boss).config.damageMult ?? 1;
+    const damage = Math.round(
+      breath.damagePerSec * (breath.beamDurationMs / 1000) * damageMult,
+    );
+    const origin: Vec3 = {
+      x: boss.position.x,
+      y: boss.position.y + COMBAT.BOSS_HIT_CENTER_Y_M,
+      z: boss.position.z,
+    };
+
+    for (const target of this.actors.values()) {
+      if (target.role !== ROLE.GUARD || target.hp <= 0) continue;
+      const player = players.get(target.playerId);
+      if (!player || !player.alive || player.connection !== "connected") continue;
+      if (player.protectedUntilMs > nowMs) continue;
+
+      const dx = target.position.x - origin.x;
+      const dz = target.position.z - origin.z;
+      const along = dx * direction.x + dz * direction.z;
+      if (along < 0 || along > breath.range) continue;
+      const perpendicular = Math.abs(-dx * direction.z + dz * direction.x);
+      if (perpendicular > breath.beamHalfWidthM + MOVEMENT.GUARD_RADIUS_M) continue;
+
+      const distance = Math.hypot(dx, dz);
+      if (distance > 1e-4) {
+        const wall = rayWallDistance(
+          origin,
+          { x: dx / distance, y: 0, z: dz / distance },
+          distance,
+        );
+        if (wall !== null && wall < distance - 0.1) continue;
+      }
+
+      target.hp = Math.max(0, target.hp - damage);
+      target.burnUntilMs = nowMs + breath.burnDurationMs;
+      target.burnDps = breath.burnDps;
+      outcome.skillHits += 1;
+      if (target.hp <= 0) {
+        target.hp = 0;
+        this.stop(target);
+        outcome.killedGuards.push(target.playerId);
+      }
+    }
+  }
+
+  /** 当前血量比例对应的阶段编号与配置。 */
+  private phaseFor(actor: ActorState): { index: number; config: BossPhaseConfig } {
+    const phases = this.config.bossPhases;
+    const ratio = actor.maxHp > 0 ? actor.hp / actor.maxHp : 0;
+    let index = phases.findIndex((phase) => ratio > phase.hpAbove);
+    if (index < 0) index = phases.length - 1;
+    const config = phases[index] ?? phases[phases.length - 1]!;
+    return { index: index + 1, config };
+  }
+
+  /** 技能方向：优先使用客户端瞄准方向（投影到 XZ），否则回退到角色朝向。 */
+  private aimDirection(actor: ActorState, aim: Vec3): Vec3 {
+    const length = Math.hypot(aim.x, aim.z);
+    if (length > 1e-4) {
+      return { x: aim.x / length, y: 0, z: aim.z / length };
+    }
+    return { x: -Math.sin(actor.yaw), y: 0, z: -Math.cos(actor.yaw) };
   }
 
   private startReload(actor: ActorState, nowMs: number): void {
@@ -695,6 +875,13 @@ export class ActorManager {
     actor.nextFireAtMs = 0;
     actor.stompReadyAtMs = 0;
     actor.stompImpactAtMs = null;
+    actor.breathReadyAtMs = 0;
+    actor.breathImpactAtMs = null;
+    actor.breathEffectEndsAtMs = 0;
+    actor.breathDirection = null;
+    actor.bossPhase = 1;
+    actor.burnUntilMs = 0;
+    actor.burnDps = 0;
     this.stop(actor);
   }
 

@@ -1,16 +1,16 @@
 {
   "v": 1,
-  "note": "Boss 配置 — 与文档 §2.4 / §7 对齐。baseHp 为 9 人基准，随守卫人数按 §2.4 缩放。当前 2 人切片临时按手枪/冲锋枪 DPS 调低绝对值，扩展到 9 人时需重新标定。",
+  "note": "Boss 配置 — 与文档 §2.4 / §7 对齐。baseHp 为 9 人基准（36000 ≈ 每名守卫 4000），随守卫人数按 §2.7 线性缩放；回合开始时锁定。",
   "boss": {
     "id": "godzilla",
     "name": "卡通哥斯拉",
-    "baseHp": 6000,
+    "baseHp": 36000,
     "moveSpeed": 4.2,
     "scale": 5.5,
     "phases": [
-      { "name": "P1", "hpAbove": 0.6, "mobSummon": false, "skillCooldownMult": 1.0, "moveSpeedMult": 1.0 },
-      { "name": "P2", "hpAbove": 0.3, "mobSummon": true,  "skillCooldownMult": 0.85, "moveSpeedMult": 1.0 },
-      { "name": "P3", "hpAbove": 0.0, "mobSummon": true,  "skillCooldownMult": 0.7,  "moveSpeedMult": 1.08, "damageMult": 0.85 }
+      { "name": "P1", "hpAbove": 0.6, "mobSummon": false, "skillCooldownMult": 1.0,  "moveSpeedMult": 1.0,  "damageMult": 1.0,  "windupMult": 1.0 },
+      { "name": "P2", "hpAbove": 0.3, "mobSummon": true,  "skillCooldownMult": 0.85, "moveSpeedMult": 1.0,  "damageMult": 0.95, "windupMult": 1.0 },
+      { "name": "P3", "hpAbove": 0.0, "mobSummon": true,  "skillCooldownMult": 0.7,  "moveSpeedMult": 1.08, "damageMult": 0.85, "windupMult": 0.85 }
     ],
     "regen": { "pctPerSec": 0.0005, "graceMs": 8000 },
     "shield": { "maxStacks": 3, "rechargeMs": 20000 },
@@ -31,10 +31,12 @@
         "name": "哥斯拉喷射",
         "cooldownMs": 16000,
         "windupMs": 2000,
+        "beamDurationMs": 300,
+        "beamHalfWidthM": 1.6,
         "range": 45,
         "damagePerSec": 240,
         "burn": { "durationMs": 3000, "dps": 30 },
-        "desc": "蓄力射线，地面预警，蓄力越久越精准"
+        "desc": "蓄力射线，地面预警，命中后短时灼烧"
       },
       {
         "id": "missiles",

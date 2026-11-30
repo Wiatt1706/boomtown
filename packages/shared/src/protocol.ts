@@ -4,7 +4,7 @@ import { z } from "zod";
  * V3 JSON 协议契约。高频输入后续可改为二进制编码，但事件语义保持不变。
  * IP 由服务端从连接读取，客户端消息不接受自报 IP。
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export const ROOM_PHASE = {
   PREPARING: "PREPARING",
@@ -126,6 +126,10 @@ export const ActorSnapshotSchema = z.object({
   reserve: z.number().int().nonnegative().nullable(),
   /** 0 表示未换弹；否则为完成换弹的服务端时间 */
   reloadingUntilMs: z.number().int().nonnegative(),
+  /** Boss 当前阶段（1~3）；守卫固定为 1。由服务端按血量比例判定。 */
+  bossPhase: z.number().int().min(1).max(3),
+  /** 灼烧结束的服务端时间；0 表示未处于灼烧。 */
+  burnUntilMs: z.number().int().nonnegative(),
 });
 export type ActorSnapshot = z.infer<typeof ActorSnapshotSchema>;
 
@@ -288,8 +292,24 @@ export const SkillStartedEventSchema = z.object({
   skill: BossSkillSchema,
   startedAtMs: z.number().int().nonnegative(),
   windupEndsAtMs: z.number().int().nonnegative(),
+  /** 技能实际效果结束时间（践踏为命中瞬间，喷射为光束结束）。 */
+  effectEndsAtMs: z.number().int().nonnegative(),
   cooldownEndsAtMs: z.number().int().nonnegative(),
+  /** 技能起点（Boss 位置），供客户端渲染预警与光束。 */
+  origin: Vec3MessageSchema,
+  /** 施法方向（单位向量），供客户端渲染方向预警。 */
   aim: Vec3MessageSchema,
+  /** 技能作用距离（米），供客户端绘制地面预警长度。 */
+  range: z.number().positive().optional(),
+});
+
+export const BossPhaseChangedEventSchema = z.object({
+  type: z.literal("boss_phase_changed"),
+  bossId: z.string().min(1),
+  phase: z.number().int().min(1).max(3),
+  /** 切换时的剩余血量比例（0~1） */
+  hpRatio: z.number().min(0).max(1),
+  atMs: z.number().int().nonnegative(),
 });
 
 export const ShotFiredEventSchema = z.object({
@@ -357,6 +377,7 @@ export const ServerEventSchema = z.discriminatedUnion("type", [
   RoundEndedEventSchema,
   RoundStartedEventSchema,
   SkillStartedEventSchema,
+  BossPhaseChangedEventSchema,
   ShotFiredEventSchema,
   InteractResolvedEventSchema,
   ScenePendingEventSchema,

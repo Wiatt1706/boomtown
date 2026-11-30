@@ -26,9 +26,23 @@ const WeaponsFileSchema = z.object({
   weapons: z.array(WeaponConfigSchema),
 });
 
+const BossPhaseSchema = z.object({
+  name: z.string().min(1),
+  /** 该阶段的血量比例下界（含上界由上一阶段给出） */
+  hpAbove: z.number().min(0).max(1),
+  mobSummon: z.boolean(),
+  skillCooldownMult: z.number().positive(),
+  moveSpeedMult: z.number().positive(),
+  damageMult: z.number().positive().optional(),
+  /** 预警（前摇）时长系数；狂暴阶段缩短 */
+  windupMult: z.number().positive().optional(),
+});
+export type BossPhaseConfig = z.infer<typeof BossPhaseSchema>;
+
 const BossFileSchema = z.object({
   boss: z.object({
     baseHp: z.number().positive(),
+    phases: z.array(BossPhaseSchema).min(1),
     skills: z.array(
       z.object({
         id: z.string().min(1),
@@ -38,6 +52,17 @@ const BossFileSchema = z.object({
         radius: z.number().positive().optional(),
         centerDamage: z.number().nonnegative().optional(),
         edgeDamage: z.number().nonnegative().optional(),
+        /** 喷射：光束持续、半宽、射程与灼烧 */
+        beamDurationMs: z.number().int().positive().optional(),
+        beamHalfWidthM: z.number().positive().optional(),
+        range: z.number().positive().optional(),
+        damagePerSec: z.number().nonnegative().optional(),
+        burn: z
+          .object({
+            durationMs: z.number().int().positive(),
+            dps: z.number().nonnegative(),
+          })
+          .optional(),
       }),
     ),
   }),
@@ -51,10 +76,24 @@ export interface StompConfig {
   edgeDamage: number;
 }
 
+export interface BreathConfig {
+  cooldownMs: number;
+  windupMs: number;
+  beamDurationMs: number;
+  beamHalfWidthM: number;
+  range: number;
+  damagePerSec: number;
+  burnDurationMs: number;
+  burnDps: number;
+}
+
 export interface CombatConfig {
   weapons: Record<string, WeaponConfig>;
   bossHp: number;
+  /** 按 hpAbove 从高到低排序，阶段编号 = 下标 + 1 */
+  bossPhases: BossPhaseConfig[];
   stomp: StompConfig;
+  breath: BreathConfig;
 }
 
 /** 当前可用的 P0 武器；其余武器仍保留在 content 中，待拾取/刷新系统接入。 */
@@ -91,14 +130,43 @@ if (
   throw new Error("content/boss.json 缺少完整的 stomp 参数");
 }
 
+const breathSkill = bossFile.boss.skills.find((skill) => skill.id === "breath");
+if (
+  !breathSkill ||
+  breathSkill.windupMs === undefined ||
+  breathSkill.beamDurationMs === undefined ||
+  breathSkill.beamHalfWidthM === undefined ||
+  breathSkill.range === undefined ||
+  breathSkill.damagePerSec === undefined ||
+  breathSkill.burn === undefined
+) {
+  throw new Error("content/boss.json 缺少完整的 breath 参数");
+}
+
+const bossPhases = [...bossFile.boss.phases].sort((a, b) => b.hpAbove - a.hpAbove);
+if (bossPhases[0]?.hpAbove !== 0.6 || bossPhases.at(-1)?.hpAbove !== 0) {
+  throw new Error("content/boss.json phases 必须覆盖 60% 与 0% 阈值");
+}
+
 export const DEFAULT_COMBAT: CombatConfig = {
   weapons,
   bossHp: bossFile.boss.baseHp,
+  bossPhases,
   stomp: {
     cooldownMs: stompSkill.cooldownMs,
     windupMs: stompSkill.windupMs,
     radius: stompSkill.radius,
     centerDamage: stompSkill.centerDamage,
     edgeDamage: stompSkill.edgeDamage,
+  },
+  breath: {
+    cooldownMs: breathSkill.cooldownMs,
+    windupMs: breathSkill.windupMs,
+    beamDurationMs: breathSkill.beamDurationMs,
+    beamHalfWidthM: breathSkill.beamHalfWidthM,
+    range: breathSkill.range,
+    damagePerSec: breathSkill.damagePerSec,
+    burnDurationMs: breathSkill.burn.durationMs,
+    burnDps: breathSkill.burn.dps,
   },
 };

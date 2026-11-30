@@ -27,7 +27,20 @@
     "props": [
       { "kind": "fountain", "position": { "x": 0, "y": 0, "z": 0 }, "scale": 1.0 },
       { "kind": "bench",    "position": { "x": 6, "y": 0, "z": -6 }, "scale": 1.0 },
-      { "kind": "crate",    "position": { "x": -8, "y": 0, "z": -4 }, "scale": 1.0 }
+      { "kind": "bench",    "position": { "x": -4, "y": 0, "z": 10 }, "scale": 1.0 },
+      { "kind": "bench",    "position": { "x": 4, "y": 0, "z": 10 }, "scale": 1.0 },
+      { "kind": "crate",    "position": { "x": -8, "y": 0, "z": -4 }, "scale": 1.0 },
+      { "kind": "crate",    "position": { "x": 10, "y": 0, "z": 16 }, "scale": 1.0 },
+      { "kind": "flowerbox", "position": { "x": -18, "y": 0, "z": 8 }, "scale": 1.0 },
+      { "kind": "flowerbox", "position": { "x": 18, "y": 0, "z": 6 }, "scale": 1.0 },
+      { "kind": "lamp",     "position": { "x": -16, "y": 0, "z": 14 }, "scale": 1.0 },
+      { "kind": "lamp",     "position": { "x": 16, "y": 0, "z": 14 }, "scale": 1.0 },
+      { "kind": "lamp",     "position": { "x": -16, "y": 0, "z": -12 }, "scale": 1.0 },
+      { "kind": "lamp",     "position": { "x": 16, "y": 0, "z": -12 }, "scale": 1.0 },
+      { "kind": "tree",     "position": { "x": -36, "y": 0, "z": 30 }, "scale": 1.0 },
+      { "kind": "tree",     "position": { "x": 36, "y": 0, "z": 30 }, "scale": 1.0 },
+      { "kind": "tree",     "position": { "x": -36, "y": 0, "z": -36 }, "scale": 1.0 },
+      { "kind": "tree",     "position": { "x": 36, "y": 0, "z": -36 }, "scale": 1.0 }
     ],
     "environment": { "seed": 7, "timeOfDay": "dusk" }
   },
@@ -36,6 +49,12 @@
       { "id": "guard1", "position": { "x": 0, "y": 0, "z": 24 }, "floor": 0, "role": "guard" },
       { "id": "guard2", "position": { "x": -14, "y": 0, "z": 22 }, "floor": 0, "role": "guard" },
       { "id": "guard3", "position": { "x": 14, "y": 0, "z": 22 }, "floor": 0, "role": "guard" },
+      { "id": "guard4", "position": { "x": -24, "y": 0, "z": 24 }, "floor": 0, "role": "guard" },
+      { "id": "guard5", "position": { "x": 24, "y": 0, "z": 26 }, "floor": 0, "role": "guard" },
+      { "id": "guard6", "position": { "x": -30, "y": 0, "z": 12 }, "floor": 0, "role": "guard" },
+      { "id": "guard7", "position": { "x": 18, "y": 0, "z": 28 }, "floor": 0, "role": "guard" },
+      { "id": "guard8", "position": { "x": -8, "y": 0, "z": 30 }, "floor": 0, "role": "guard" },
+      { "id": "guard9", "position": { "x": 8, "y": 0, "z": 30 }, "floor": 0, "role": "guard" },
       { "id": "boss1",  "position": { "x": 0, "y": 0, "z": -22 }, "floor": 0, "role": "boss" }
     ],
     "bossNest": { "id": "nest", "position": { "x": 0, "y": 0, "z": -22 }, "floor": 0 },
@@ -46,11 +65,15 @@
     "ammoCrates": [
       { "id": "a1", "position": { "x": -12, "y": 0, "z": 8 }, "pool": "light", "respawn": 40 },
       { "id": "a2", "position": { "x": 12, "y": 0, "z": 8 }, "pool": "heavy", "respawn": 40 },
-      { "id": "a3", "position": { "x": 0, "y": 0, "z": -8 }, "pool": "special", "respawn": 55 }
+      { "id": "a3", "position": { "x": 0, "y": 0, "z": -8 }, "pool": "special", "respawn": 55 },
+      { "id": "a4", "position": { "x": -24, "y": 0, "z": 16 }, "pool": "light", "respawn": 40 },
+      { "id": "a5", "position": { "x": 20, "y": 0, "z": 20 }, "pool": "heavy", "respawn": 40 }
     ],
     "weaponRacks": [
       { "id": "w1", "position": { "x": 6, "y": 0, "z": 2 }, "weapon": "smg", "respawn": 75 },
-      { "id": "w2", "position": { "x": -6, "y": 0, "z": 2 }, "weapon": "rifle", "respawn": 75 }
+      { "id": "w2", "position": { "x": -6, "y": 0, "z": 2 }, "weapon": "rifle", "respawn": 75 },
+      { "id": "w3", "position": { "x": -16, "y": 0, "z": -2 }, "weapon": "smg", "respawn": 75 },
+      { "id": "w4", "position": { "x": 16, "y": 0, "z": -4 }, "weapon": "rifle", "respawn": 75 }
     ],
     "climbPoints": [
       { "id": "c1", "kind": "crate_stack", "position": { "x": -8, "y": 0, "z": -4 }, "to": "roof_b_house" },
