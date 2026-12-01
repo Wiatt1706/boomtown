@@ -69,7 +69,7 @@ interface SceneSnapshotRef {
 
 export default function Home() {
   const network = useRef<GameNetwork | null>(null);
-  const look = useRef<LookState>({ yaw: 0, pitch: 0 });
+  const look = useRef<LookState>({ yaw: 0, pitch: 0, ads: false });
   const localPosition = useRef<Vec3 | null>(null);
   const shotId = useRef(0);
   const stompId = useRef(0);

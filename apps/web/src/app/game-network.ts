@@ -25,6 +25,8 @@ export type RoundEndedEvent = Extract<ServerEvent, { type: "round_ended" }>;
 export interface LookState {
   yaw: number;
   pitch: number;
+  /** 右键 ADS 瞄准中 */
+  ads: boolean;
 }
 
 export interface InteractTarget {
@@ -415,14 +417,27 @@ export class GameNetwork {
   };
 
   private readonly onMouseDown = (event: MouseEvent): void => {
-    if (event.button !== 0) return;
     const canvas = event.target;
     if (!(canvas instanceof HTMLCanvasElement)) return;
+    if (event.button === 2) {
+      // 右键 ADS：切换瞄准状态 + 请求锁定
+      this.look.current.ads = true;
+      if (document.pointerLockElement !== canvas) {
+        try {
+          void canvas.requestPointerLock();
+        } catch {
+          // 忽略
+        }
+      }
+      event.preventDefault();
+      return;
+    }
+    if (event.button !== 0) return;
     if (document.pointerLockElement !== canvas) {
       try {
         void canvas.requestPointerLock();
       } catch {
-        // 浏览器拒绝锁定时仍可通过重复点击重试
+        // 忽略
       }
       return;
     }
@@ -431,14 +446,16 @@ export class GameNetwork {
 
   private readonly onMouseUp = (event: MouseEvent): void => {
     if (event.button === 0) this.firing = false;
+    if (event.button === 2) this.look.current.ads = false;
   };
 
   private readonly onMouseMove = (event: MouseEvent): void => {
     if (!(document.pointerLockElement instanceof HTMLCanvasElement)) return;
-    this.look.current.yaw -= event.movementX * LOOK_SENSITIVITY;
+    const sens = LOOK_SENSITIVITY * (this.look.current.ads ? 0.35 : 1);
+    this.look.current.yaw -= event.movementX * sens;
     this.look.current.pitch = Math.max(
       -1.2,
-      Math.min(1.2, this.look.current.pitch - event.movementY * LOOK_SENSITIVITY),
+      Math.min(1.2, this.look.current.pitch - event.movementY * sens),
     );
   };
 

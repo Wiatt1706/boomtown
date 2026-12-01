@@ -28,7 +28,25 @@ const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
 });
 
 const CAMERA_DISTANCE = 8.5;
+const CAMERA_DISTANCE_ADS = 4.2;
 const CAMERA_HEIGHT = 2.6;
+const BASE_FOV = 70;
+const SPRINT_FOV = 82;
+const ADS_FOV = 45;
+/** Walk Bob 参数 */
+const BOB_SPEED_WALK = 10;      // Hz（走路 bob 频率）
+const BOB_SPEED_SPRINT = 14;   // Hz（冲刺更快的 bob 频率）
+const BOB_HEIGHT_WALK = 0.05;  // 走路上下摆（米）
+const BOB_HEIGHT_SPRINT = 0.09;// 冲刺上下摆
+const BOB_LATERAL_WALK = 0.025;// 走路左右摆
+const BOB_LATERAL_SPRINT = 0.05;
+/** View Kick + Recovery（RCS 经典手感） */
+const KICK_PITCH_PER_SHOT = 0.012;  // 每次射击视角上抬弧度
+const KICK_RECOVERY_RATE = 22;      // 指数衰减速率（rad/s）
+/** ADS 过渡速率 */
+const ADS_FOV_LERP = 14;
+const ADS_DIST_LERP = 12;
+const SPRINT_FOV_LERP = 10;
 
 const WORLD_HALF_WIDTH = TOWN_SQUARE.world.area.width / 2;
 const WORLD_HALF_DEPTH = TOWN_SQUARE.world.area.depth / 2;
@@ -357,6 +375,18 @@ function CameraRig({
   const desired = useMemo(() => new THREE.Vector3(), []);
   const shakeOffset = useMemo(() => new THREE.Vector3(), []);
   const initialized = useRef(false);
+  /** Walk Bob 相位，随时间累加，仅移动时推进 */
+  const bobPhaseRef = useRef(0);
+  /** 射击后坐力：视角瞬时上抬，然后以阻尼回落 */
+  const kickPitchRef = useRef(0);
+  /** 上一帧 firing 状态 —— 边沿触发 kick */
+  const lastFiringRef = useRef(false);
+  /** 平滑 FOV 当前值 */
+  const fovRef = useRef(BASE_FOV);
+  /** 平滑相机距离当前值 */
+  const distRef = useRef(CAMERA_DISTANCE);
+  /** 上一帧 shake intensity —— 边沿触发 view kick */
+  const lastShakeRef = useRef(0);
 
   useFrame(({ camera }, deltaRaw) => {
     const sid = sceneStateRef.current;
@@ -470,22 +500,68 @@ function CameraRig({
       if (t >= 1) st.snapStartAt = 0;
     }
 
-    // ---------- 6) 相机跟随 st.pos ----------
+    // =====================================================================
+    // 6) Walk Bob —— 走路/冲刺时相机做正弦上下 + 左右摆动，角色"活起来"
+    // =====================================================================
+    const ads = !!look.current.ads;
+    const isSprinting = !isBoss && sprinting;
+    const bobActive = inputActive && st.grounded && !ads;
+    if (bobActive) {
+      const bobSpeed = isSprinting ? BOB_SPEED_SPRINT : BOB_SPEED_WALK;
+      bobPhaseRef.current += bobSpeed * dt * Math.PI * 2;
+    } else {
+      // 不移动时缓慢衰减到 0，让 stop→move 过渡自然
+      bobPhaseRef.current *= Math.exp(-3 * dt);
+    }
+    const bobHeight = isSprinting ? BOB_HEIGHT_SPRINT : BOB_HEIGHT_WALK;
+    const bobLateral = isSprinting ? BOB_LATERAL_SPRINT : BOB_LATERAL_WALK;
+    const bobY = Math.sin(bobPhaseRef.current) * bobHeight;
+    const bobX = Math.cos(bobPhaseRef.current * 2) * bobLateral;
+
+    // =====================================================================
+    // 7) View Kick + Recovery —— 射击时视角瞬时上抬 + 指数阻尼回落
+    //    边沿触发（shake intensity 从 0 跳到正值），给 RCS 经典打击感
+    // =====================================================================
+    const curShake = shakeRef.current.intensity;
+    if (curShake > 0 && lastShakeRef.current === 0) {
+      kickPitchRef.current += KICK_PITCH_PER_SHOT * (curShake / 0.45);
+    }
+    lastShakeRef.current = curShake;
+    // Recovery：指数衰减回到 0
+    kickPitchRef.current *= Math.exp(-KICK_RECOVERY_RATE * dt);
+
+    // =====================================================================
+    // 8) FOV 动态插值 —— ADS 缩小 / Sprint 扩 / 基准 70°
+    // =====================================================================
+    const baseFov = ads ? ADS_FOV : (isSprinting ? SPRINT_FOV : BASE_FOV);
+    const fovLerp = ads ? ADS_FOV_LERP : (isSprinting ? SPRINT_FOV_LERP : 8);
+    fovRef.current += (baseFov - fovRef.current) * (1 - Math.exp(-fovLerp * dt));
+    const persp = camera as THREE.PerspectiveCamera;
+    persp.fov = fovRef.current;
+    persp.updateProjectionMatrix();
+
+    // =====================================================================
+    // 9) 相机跟随 —— ADS 拉近 + Walk Bob 叠加 + 震屏 + lerp 插值
+    // =====================================================================
     const predictedYaw = look.current.yaw;
+    const desiredDist = ads ? CAMERA_DISTANCE_ADS : CAMERA_DISTANCE;
+    // 距离也做平滑过渡，ADS/解除 ADS 不会硬切
+    distRef.current += (desiredDist - distRef.current) * (1 - Math.exp(-ADS_DIST_LERP * dt));
+
     forward.set(
-      -Math.sin(predictedYaw) * Math.cos(look.current.pitch),
-      Math.sin(look.current.pitch),
-      -Math.cos(predictedYaw) * Math.cos(look.current.pitch),
+      -Math.sin(predictedYaw) * Math.cos(look.current.pitch + kickPitchRef.current),
+      Math.sin(look.current.pitch + kickPitchRef.current),
+      -Math.cos(predictedYaw) * Math.cos(look.current.pitch + kickPitchRef.current),
     );
     focus.set(st.pos.x, 1.9 + (st.grounded ? 0 : Math.max(0, st.pos.y - localActor.position.y)), st.pos.z);
-    // 相机位置在角色后方（朝 -yaw 方向偏移）
+    // Walk Bob 叠加到相机挂点（相对 focus 的 x/y 偏移）
     desired.set(
-      focus.x + Math.sin(predictedYaw) * CAMERA_DISTANCE,
-      focus.y + CAMERA_HEIGHT,
-      focus.z + Math.cos(predictedYaw) * CAMERA_DISTANCE,
+      focus.x + Math.sin(predictedYaw) * distRef.current + bobX,
+      focus.y + CAMERA_HEIGHT + bobY,
+      focus.z + Math.cos(predictedYaw) * distRef.current,
     );
 
-    // ---------- 7) 震屏 ----------
+    // ---------- 震屏 ----------
     const shakeAge = (performance.now() - shakeRef.current.time) / 1000;
     if (shakeAge < 0.35 && shakeRef.current.intensity > 0) {
       const falloff = Math.exp(-shakeAge * 10);
@@ -498,12 +574,12 @@ function CameraRig({
       shakeOffset.set(0, 0, 0);
     }
 
-    // ---------- 8) 相机插值（指数平滑，dt-aware）----------
-    // 系数 5 比之前的 12 慢一倍多：相机不再急着追每帧变化的 target，
-    // moving target lerp 引起的相位滞后振荡显著减轻。
+    // ---------- 相机插值（指数平滑，dt-aware）----------
+    // ADS 时相机更"紧"——lerp 系数提高到 10，让瞄准响应更快
+    const lerpRate = ads ? 10 : 5;
     const target = desired.add(shakeOffset);
     if (initialized.current) {
-      camera.position.lerp(target, 1 - Math.exp(-5 * dt));
+      camera.position.lerp(target, 1 - Math.exp(-lerpRate * dt));
     } else {
       camera.position.copy(target);
       initialized.current = true;
