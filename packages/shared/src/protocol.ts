@@ -111,8 +111,18 @@ export const RoomSnapshotSchema = z.object({
 });
 export type RoomSnapshot = z.infer<typeof RoomSnapshotSchema>;
 
+/** Actor 类型：玩家角色或服务端 AI 小怪；老客户端缺省按玩家处理。 */
+export const ACTOR_KIND = {
+  PLAYER: "player",
+  MONSTER: "monster",
+} as const;
+export const ActorKindSchema = z.enum([ACTOR_KIND.PLAYER, ACTOR_KIND.MONSTER]);
+export type ActorKind = z.infer<typeof ActorKindSchema>;
+
 export const ActorSnapshotSchema = z.object({
   playerId: z.string().min(1),
+  /** 缺省 player，保证未升级的旧服务端快照仍可解析 */
+  kind: ActorKindSchema.default(ACTOR_KIND.PLAYER),
   sequence: z.number().int().nonnegative(),
   position: Vec3MessageSchema,
   velocity: Vec3MessageSchema,
@@ -323,6 +333,16 @@ export const ShotFiredEventSchema = z.object({
   atMs: z.number().int().nonnegative(),
 });
 
+/** AI 小怪近战命中守卫：服务端权威伤害，客户端只做反馈。 */
+export const MonsterAttackEventSchema = z.object({
+  type: z.literal("monster_attack"),
+  monsterId: z.string().min(1),
+  playerId: z.string().min(1),
+  damage: z.number().nonnegative(),
+  atMs: z.number().int().nonnegative(),
+  origin: Vec3MessageSchema,
+});
+
 export const InteractResolvedEventSchema = z.object({
   type: z.literal("interact_resolved"),
   playerId: z.string().min(1),
@@ -379,6 +399,7 @@ export const ServerEventSchema = z.discriminatedUnion("type", [
   SkillStartedEventSchema,
   BossPhaseChangedEventSchema,
   ShotFiredEventSchema,
+  MonsterAttackEventSchema,
   InteractResolvedEventSchema,
   ScenePendingEventSchema,
   SceneAppliedEventSchema,

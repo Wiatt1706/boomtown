@@ -16,6 +16,7 @@ export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "er
 export type WelcomeEvent = Extract<ServerEvent, { type: "welcome" }>;
 export type SnapshotEvent = Extract<ServerEvent, { type: "snapshot" }>;
 export type ShotEvent = Extract<ServerEvent, { type: "shot_fired" }>;
+export type MonsterAttackEvent = Extract<ServerEvent, { type: "monster_attack" }>;
 export type SkillStartedEvent = Extract<ServerEvent, { type: "skill_started" }>;
 export type BossPhaseChangedEvent = Extract<ServerEvent, { type: "boss_phase_changed" }>;
 export type InteractResolvedEvent = Extract<ServerEvent, { type: "interact_resolved" }>;
@@ -61,6 +62,7 @@ interface NetworkCallbacks {
   onWelcome(event: WelcomeEvent): void;
   onSnapshot(event: SnapshotEvent): void;
   onShot(event: ShotEvent): void;
+  onMonsterAttack(event: MonsterAttackEvent): void;
   onSkillStarted(event: SkillStartedEvent): void;
   onBossPhaseChanged(event: BossPhaseChangedEvent): void;
   onInteractResolved(event: InteractResolvedEvent): void;
@@ -237,6 +239,9 @@ export class GameNetwork {
         break;
       case "shot_fired":
         this.callbacks.onShot(event);
+        break;
+      case "monster_attack":
+        this.callbacks.onMonsterAttack(event);
         break;
       case "skill_started":
         this.callbacks.onSkillStarted(event);

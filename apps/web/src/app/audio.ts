@@ -105,6 +105,12 @@ class GameAudio {
     this.tone(920, 0.06, "triangle", 0.05, 620);
   }
 
+  /** 被小怪近战命中：闷响 + 短促撕裂噪声，和开枪命中区分开 */
+  hurt(): void {
+    this.tone(120, 0.14, "sawtooth", 0.06, 62);
+    this.noise(0.09, 0.035, 640);
+  }
+
   stomp(): void {
     this.tone(72, 0.32, "sine", 0.14, 42);
     this.noise(0.22, 0.12, 240);

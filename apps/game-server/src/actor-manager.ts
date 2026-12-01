@@ -2,6 +2,7 @@ import {
   BOSS_SKILL,
   INPUT_BUTTON,
   INTERACT,
+  MONSTER,
   PROTOCOL,
   ROLE,
   ROOM_PHASE,
@@ -121,6 +122,31 @@ interface ActorState {
   lastInputAtMs: number;
 }
 
+/** 小怪状态机：巡逻 → 追击 → 攻击 → 返回。决策只在服务端 tick 内发生。 */
+type MonsterMode = "patrol" | "chase" | "attack" | "return";
+
+interface MonsterState {
+  id: string;
+  spawnerId: string;
+  /** 出生点，也是脱战返回点 */
+  home: Vec3;
+  /** 围绕 home 的巡逻路点 */
+  patrol: Vec3[];
+  patrolIndex: number;
+  position: Vec3;
+  velocity: Vec3;
+  yaw: number;
+  hp: number;
+  maxHp: number;
+  mode: MonsterMode;
+  targetId: string | null;
+  /** 最近一次确认看到目标的时间，用于追击记忆 */
+  lastSeenAtMs: number;
+  nextAttackAtMs: number;
+  /** >0 表示已死亡，到点复活 */
+  respawnAtMs: number;
+}
+
 interface SolidBox {
   minX: number;
   maxX: number;
@@ -221,6 +247,7 @@ function lookDirection(yaw: number, pitch: number): Vec3 {
 /** 服务端唯一的角色位置与战斗状态真源；客户端输入不会直接修改这些数值。 */
 export class ActorManager {
   private readonly actors = new Map<string, ActorState>();
+  private readonly monsters = new Map<string, MonsterState>();
   private readonly ammoCrateReadyAt = new Map<string, number>();
   private readonly weaponRackReadyAt = new Map<string, number>();
 
@@ -421,6 +448,13 @@ export class ActorManager {
         for (const actor of this.actors.values()) {
           this.resetActor(actor, room, balance);
         }
+        this.spawnMonsters();
+      } else if (
+        event.type === "phase_changed" &&
+        event.phase !== ROOM_PHASE.FIGHTING
+      ) {
+        // 非战斗阶段清场，避免守卫视角里残留上一回合的小怪
+        this.monsters.clear();
       } else if (event.type === "player_respawned") {
         const actor = this.actors.get(event.playerId);
         if (actor) this.resetActor(actor, room);
@@ -580,6 +614,9 @@ export class ActorManager {
       }
     }
 
+    // AI 小怪在玩家移动之后决策：追击 / 攻击 / 脱战返回。
+    this.tickMonsters(room, players, nowMs, outcome);
+
     for (const actor of this.actors.values()) {
       if (actor.stompImpactAtMs === null || nowMs < actor.stompImpactAtMs) continue;
       actor.stompImpactAtMs = null;
@@ -614,12 +651,13 @@ export class ActorManager {
   }
 
   getSnapshot(): ActorSnapshot[] {
-    return [...this.actors.values()]
+    const players: ActorSnapshot[] = [...this.actors.values()]
       .sort((a, b) => a.playerId.localeCompare(b.playerId))
       .map((actor) => {
         const ammo = actor.ammo.get(actor.weapon);
         return {
           playerId: actor.playerId,
+          kind: "player" as const,
           sequence: actor.sequence,
           position: { ...actor.position },
           velocity: { ...actor.velocity },
@@ -636,6 +674,30 @@ export class ActorManager {
           burnUntilMs: actor.burnUntilMs > 0 ? actor.burnUntilMs : 0,
         };
       });
+
+    // 小怪排在玩家之后：客户端按 kind 分配到不同的渲染槽位。
+    const monsters: ActorSnapshot[] = [...this.monsters.values()]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((monster) => ({
+        playerId: monster.id,
+        kind: "monster" as const,
+        sequence: 0,
+        position: { ...monster.position },
+        velocity: { ...monster.velocity },
+        yaw: monster.yaw,
+        pitch: 0,
+        hp: monster.hp,
+        maxHp: monster.maxHp,
+        weapon: "pistol" as WeaponId,
+        weaponName: "小怪",
+        magazine: 0,
+        reserve: null,
+        reloadingUntilMs: 0,
+        bossPhase: 1,
+        burnUntilMs: 0,
+      }));
+
+    return [...players, ...monsters];
   }
 
   private tryFire(
@@ -663,6 +725,7 @@ export class ActorManager {
 
     let distance = weapon.range;
     let hit: ActorState | null = null;
+    let hitMonster: MonsterState | null = null;
     if (target && target.hp > 0) {
       const hitDistance = raySphereDistance(
         origin,
@@ -680,10 +743,31 @@ export class ActorManager {
       }
     }
 
+    // 小怪与 Boss 共享同一条弹道，取最近命中；被墙挡住则以墙为准。
+    for (const monster of this.monsters.values()) {
+      if (monster.hp <= 0) continue;
+      const hitDistance = raySphereDistance(
+        origin,
+        direction,
+        {
+          x: monster.position.x,
+          y: monster.position.y + MONSTER.HIT_CENTER_Y_M,
+          z: monster.position.z,
+        },
+        MONSTER.HIT_RADIUS_M,
+      );
+      if (hitDistance !== null && hitDistance <= weapon.range && hitDistance < distance) {
+        distance = hitDistance;
+        hit = null;
+        hitMonster = monster;
+      }
+    }
+
     const wallDistance = rayWallDistance(origin, direction, weapon.range);
     if (wallDistance !== null && wallDistance < distance) {
       distance = wallDistance;
       hit = null;
+      hitMonster = null;
     }
 
     let damage = 0;
@@ -691,6 +775,14 @@ export class ActorManager {
       damage = weapon.damage;
       hit.hp = Math.max(0, hit.hp - damage);
       if (hit.hp <= 0) outcome.bossDefeated = true;
+    } else if (hitMonster) {
+      damage = weapon.damage;
+      hitMonster.hp = Math.max(0, hitMonster.hp - damage);
+      if (hitMonster.hp <= 0) {
+        hitMonster.hp = 0;
+        hitMonster.respawnAtMs = nowMs + MONSTER.RESPAWN_MS;
+        this.haltMonster(hitMonster);
+      }
     }
 
     outcome.events.push({
@@ -703,7 +795,7 @@ export class ActorManager {
         y: origin.y + direction.y * distance,
         z: origin.z + direction.z * distance,
       },
-      hitPlayerId: hit?.playerId ?? null,
+      hitPlayerId: hit?.playerId ?? hitMonster?.id ?? null,
       damage,
       atMs: nowMs,
     });
@@ -839,6 +931,271 @@ export class ActorManager {
       ammo.reserve === null ? needed : Math.min(needed, ammo.reserve);
     ammo.magazine += available;
     if (ammo.reserve !== null) ammo.reserve -= available;
+  }
+
+  /* --------------------------- AI 小怪 --------------------------- */
+
+  /** 回合开始按地图 spawners 配置生成小怪：数量与位置完全由关卡数据驱动。 */
+  private spawnMonsters(): void {
+    this.monsters.clear();
+    for (const spawner of TOWN_SQUARE.gameLayer.spawners) {
+      const count = Math.max(1, spawner.count);
+      for (let index = 0; index < count; index += 1) {
+        const ring = (Math.PI * 2 * index) / count;
+        const x = spawner.position.x + Math.cos(ring) * 2.4;
+        const z = spawner.position.z + Math.sin(ring) * 2.4;
+        const home: Vec3 = { x, y: 0, z };
+        const patrol: Vec3[] = [0, 1, 2, 3].map((step) => {
+          const angle = (Math.PI * 2 * step) / 4 + ring;
+          return {
+            x: home.x + Math.cos(angle) * MONSTER.PATROL_RADIUS_M,
+            y: 0,
+            z: home.z + Math.sin(angle) * MONSTER.PATROL_RADIUS_M,
+          };
+        });
+        const id = `monster:${spawner.id}:${index}`;
+        this.monsters.set(id, {
+          id,
+          spawnerId: spawner.id,
+          home,
+          patrol,
+          patrolIndex: (index * 2) % patrol.length,
+          position: { ...home },
+          velocity: { x: 0, y: 0, z: 0 },
+          // 出生时朝向广场中心，避免一开始就背对守卫
+          yaw: Math.atan2(x, z),
+          hp: MONSTER.MAX_HP,
+          maxHp: MONSTER.MAX_HP,
+          mode: "patrol",
+          targetId: null,
+          lastSeenAtMs: 0,
+          nextAttackAtMs: 0,
+          respawnAtMs: 0,
+        });
+      }
+    }
+  }
+
+  private tickMonsters(
+    room: RoomSnapshot,
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+    outcome: CombatOutcome,
+  ): void {
+    if (this.monsters.size === 0) return;
+    const dt = 1 / PROTOCOL.TICK_RATE;
+    const fighting = room.phase === ROOM_PHASE.FIGHTING;
+
+    for (const monster of this.monsters.values()) {
+      if (monster.hp <= 0) {
+        if (fighting && monster.respawnAtMs > 0 && nowMs >= monster.respawnAtMs) {
+          this.reviveMonster(monster);
+        }
+        continue;
+      }
+      if (!fighting) {
+        this.haltMonster(monster);
+        continue;
+      }
+
+      const seen = this.pickMonsterTarget(monster, players, nowMs);
+      if (seen) {
+        monster.targetId = seen.playerId;
+        monster.lastSeenAtMs = nowMs;
+      }
+
+      const targetId = monster.targetId;
+      const targetActor =
+        targetId !== null && nowMs - monster.lastSeenAtMs <= MONSTER.CHASE_MEMORY_MS
+          ? this.actors.get(targetId)
+          : undefined;
+      const targetAlive = targetActor && targetActor.hp > 0 ? targetActor : null;
+
+      const homeDistance = Math.hypot(
+        monster.position.x - monster.home.x,
+        monster.position.z - monster.home.z,
+      );
+      if (homeDistance > MONSTER.LEASH_RADIUS_M) {
+        monster.targetId = null;
+        monster.mode = "return";
+      }
+
+      if (monster.mode === "return") {
+        if (this.moveMonster(monster, monster.home, MONSTER.CHASE_SPEED_MPS, dt)) {
+          monster.mode = "patrol";
+        }
+        continue;
+      }
+
+      if (targetAlive) {
+        const distance = Math.hypot(
+          targetAlive.position.x - monster.position.x,
+          targetAlive.position.z - monster.position.z,
+        );
+        if (distance <= MONSTER.ATTACK_RANGE_M) {
+          monster.mode = "attack";
+          this.haltMonster(monster);
+          this.turnMonster(monster, targetAlive.position, dt);
+          if (nowMs >= monster.nextAttackAtMs) {
+            monster.nextAttackAtMs = nowMs + MONSTER.ATTACK_INTERVAL_MS;
+            this.monsterStrike(monster, targetAlive, players, nowMs, outcome);
+          }
+        } else {
+          monster.mode = "chase";
+          this.moveMonster(monster, targetAlive.position, MONSTER.CHASE_SPEED_MPS, dt);
+        }
+        continue;
+      }
+
+      monster.mode = "patrol";
+      monster.targetId = null;
+      const waypoint = monster.patrol[monster.patrolIndex] ?? monster.home;
+      if (this.moveMonster(monster, waypoint, MONSTER.PATROL_SPEED_MPS, dt)) {
+        monster.patrolIndex = (monster.patrolIndex + 1) % monster.patrol.length;
+      }
+    }
+  }
+
+  /** 视锥内最近的守卫；贴身距离与视锥外都需要视线无遮挡。 */
+  private pickMonsterTarget(
+    monster: MonsterState,
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+  ): ActorState | null {
+    const facingX = -Math.sin(monster.yaw);
+    const facingZ = -Math.cos(monster.yaw);
+    let best: ActorState | null = null;
+    let bestDistance: number = MONSTER.SENSE_RADIUS_M;
+
+    for (const candidate of this.actors.values()) {
+      if (candidate.role !== ROLE.GUARD || candidate.hp <= 0) continue;
+      const player = players.get(candidate.playerId);
+      if (!player || !player.alive || player.connection !== "connected") continue;
+      if (player.protectedUntilMs > nowMs) continue;
+
+      const dx = candidate.position.x - monster.position.x;
+      const dz = candidate.position.z - monster.position.z;
+      const distance = Math.hypot(dx, dz);
+      if (distance > bestDistance) continue;
+
+      if (distance > MONSTER.SENSE_NEAR_M && distance > 1e-4) {
+        const forward = (dx * facingX + dz * facingZ) / distance;
+        if (forward < Math.cos(MONSTER.SENSE_HALF_ANGLE_RAD)) continue;
+        const wall = rayWallDistance(
+          { x: monster.position.x, y: MONSTER.HIT_CENTER_Y_M, z: monster.position.z },
+          { x: dx / distance, y: 0, z: dz / distance },
+          distance,
+        );
+        if (wall !== null && wall < distance - 0.2) continue;
+      }
+
+      best = candidate;
+      bestDistance = distance;
+    }
+    return best;
+  }
+
+  private monsterStrike(
+    monster: MonsterState,
+    target: ActorState,
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+    outcome: CombatOutcome,
+  ): void {
+    const player = players.get(target.playerId);
+    if (!player || !player.alive || player.connection !== "connected") return;
+    if (player.protectedUntilMs > nowMs) return;
+
+    const distance = Math.hypot(
+      target.position.x - monster.position.x,
+      target.position.z - monster.position.z,
+    );
+    if (distance > MONSTER.ATTACK_RANGE_M + 0.4) return;
+
+    target.hp = Math.max(0, target.hp - MONSTER.ATTACK_DAMAGE);
+    outcome.events.push({
+      type: "monster_attack",
+      monsterId: monster.id,
+      playerId: target.playerId,
+      damage: MONSTER.ATTACK_DAMAGE,
+      atMs: nowMs,
+      origin: { ...monster.position },
+    });
+    if (target.hp <= 0) {
+      target.hp = 0;
+      this.stop(target);
+      outcome.killedGuards.push(target.playerId);
+    }
+  }
+
+  private reviveMonster(monster: MonsterState): void {
+    monster.hp = monster.maxHp;
+    monster.respawnAtMs = 0;
+    monster.targetId = null;
+    monster.lastSeenAtMs = 0;
+    monster.nextAttackAtMs = 0;
+    monster.mode = "return";
+    monster.velocity = { x: 0, y: 0, z: 0 };
+  }
+
+  /** 朝目标平移一步；返回 true 表示已到达。 */
+  private moveMonster(
+    monster: MonsterState,
+    target: Vec3,
+    speed: number,
+    dt: number,
+  ): boolean {
+    const dx = target.x - monster.position.x;
+    const dz = target.z - monster.position.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance < 0.35) {
+      this.haltMonster(monster);
+      return true;
+    }
+
+    this.turnMonster(monster, target, dt);
+    const radius = MONSTER.RADIUS_M;
+    const step = speed * dt;
+    const nextX = this.clampToWorld(
+      monster.position.x + (dx / distance) * step,
+      radius,
+      TOWN_SQUARE.world.area.width / 2,
+    );
+    const nextZ = this.clampToWorld(
+      monster.position.z + (dz / distance) * step,
+      radius,
+      TOWN_SQUARE.world.area.depth / 2,
+    );
+    const resolvedX = this.isBlocked(nextX, monster.position.z, radius)
+      ? monster.position.x
+      : nextX;
+    const resolvedZ = this.isBlocked(resolvedX, nextZ, radius)
+      ? monster.position.z
+      : nextZ;
+    monster.velocity = {
+      x: (resolvedX - monster.position.x) / dt,
+      y: 0,
+      z: (resolvedZ - monster.position.z) / dt,
+    };
+    monster.position.x = resolvedX;
+    monster.position.z = resolvedZ;
+    return false;
+  }
+
+  private turnMonster(monster: MonsterState, target: Vec3, dt: number): void {
+    const dx = target.x - monster.position.x;
+    const dz = target.z - monster.position.z;
+    if (Math.hypot(dx, dz) < 1e-4) return;
+    const desired = Math.atan2(-dx, -dz);
+    let diff = desired - monster.yaw;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const maxStep = MONSTER.TURN_RATE * dt;
+    monster.yaw += Math.max(-maxStep, Math.min(maxStep, diff));
+  }
+
+  private haltMonster(monster: MonsterState): void {
+    monster.velocity = { x: 0, y: 0, z: 0 };
   }
 
   private bossActor(room: RoomSnapshot): ActorState | undefined {

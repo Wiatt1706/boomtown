@@ -7,6 +7,7 @@ import type {
   ConnectionStatus,
   InteractResolvedEvent,
   LookState,
+  MonsterAttackEvent,
   RoundEndedEvent,
 } from "./game-network";
 import { GameScene } from "./game-scene";
@@ -280,6 +281,10 @@ export default function Home() {
               : "已补充弹药"
             : INTERACT_REASON[event.reason ?? ""] ?? "交互失败";
           setNotice({ text, receivedAt: performance.now() });
+        },
+        onMonsterAttack: (event: MonsterAttackEvent) => {
+          // 只有打到自己身上才给反馈；伤害数字仍以服务端快照为准
+          if (event.playerId === playerIdRef.current) gameAudio.hurt();
         },
         onRoundEnded: (event: RoundEndedEvent) => {
           setRoundSummary(event);

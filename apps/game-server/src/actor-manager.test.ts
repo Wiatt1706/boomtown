@@ -148,7 +148,7 @@ test("断线冻结并保留位置，重连后从序列 1 继续输入", () => {
   assert.equal(actors.getSnapshot().length, 0);
 });
 
-test("回合开始按新角色重置出生点和 HP，不生成 AI Actor", () => {
+test("回合开始按新角色重置出生点和 HP，并按地图配置生成小怪", () => {
   const room = new PermanentRoom();
   const actors = new ActorManager();
   room.join("a", 0);
@@ -168,7 +168,12 @@ test("回合开始按新角色重置出生点和 HP，不生成 AI Actor", () =>
   assert.deepEqual(guard.position, { x: 0, y: 0, z: 24 });
   assert.equal(boss.hp, Math.round(DEFAULT_COMBAT.bossHp * balanceForGuards(1).hpFactor));
   assert.equal(guard.hp, 100);
-  assert.equal(actors.getSnapshot().length, 2);
+
+  const all = actors.getSnapshot();
+  assert.equal(all.filter((actor) => actor.kind === "player").length, 2);
+  const monsters = all.filter((actor) => actor.kind === "monster");
+  assert.equal(monsters.length, 6);
+  assert.ok(monsters.every((monster) => monster.maxHp > 0 && monster.hp === monster.maxHp));
 });
 
 function createFight(config?: CombatConfig) {
@@ -540,5 +545,80 @@ test("同一时间只允许一个技能前摇，冷却期间拒绝再次施放",
   assert.ok(actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 12_000));
   assert.equal(actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 12_100), null);
   assert.equal(actors.applySkill("a", BREATH_EVENT, room.getSnapshot(), 12_100), null);
+});
+
+test("小怪侦测到守卫后追击，并按服务端间隔造成近战伤害", () => {
+  const { room, actors } = createFight();
+  let now = walkTo(actors, room, "b", { x: -24, z: -14 }, 10_500);
+
+  const hpBefore = actorOf(actors, "b").hp;
+  let attacks = 0;
+  let damage = 0;
+  for (let frame = 0; frame < 150; frame += 1) {
+    now += 1000 / 30;
+    const outcome = actors.tick(room.getSnapshot(), now);
+    for (const event of outcome.events) {
+      if (event.type !== "monster_attack" || event.playerId !== "b") continue;
+      attacks += 1;
+      damage += event.damage;
+    }
+  }
+
+  assert.ok(attacks > 0, "小怪应当追击并命中守卫");
+  // 伤害只由服务端结算，客户端无法自报
+  assert.equal(actorOf(actors, "b").hp, Math.max(0, hpBefore - damage));
+});
+
+test("守卫射击可击杀小怪，小怪按复活冷却重新出现", () => {
+  const { room, actors } = createFight();
+  let now = walkTo(actors, room, "b", { x: -24, z: -14 }, 10_500);
+  const monsterId = "monster:s1:0";
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    if (actorOf(actors, monsterId).hp <= 0) break;
+    const guardPosition = actorOf(actors, "b").position;
+    const monsterPosition = actorOf(actors, monsterId).position;
+    const dx = monsterPosition.x - guardPosition.x;
+    const dz = monsterPosition.z - guardPosition.z;
+    // 每发重新对准移动中的小怪
+    actors.applyInput(
+      "b",
+      { ...input(++sequenceCounter, { x: 0, z: 0 }, INPUT_BUTTON.FIRE), yaw: Math.atan2(-dx, -dz) },
+      now,
+    );
+    for (let frame = 0; frame < 10; frame += 1) {
+      now += 1000 / 30;
+      actors.tick(room.getSnapshot(), now);
+    }
+  }
+
+  assert.equal(actorOf(actors, monsterId).hp, 0);
+
+  now += 5_500;
+  actors.tick(room.getSnapshot(), now);
+  const revived = actorOf(actors, monsterId);
+  assert.equal(revived.hp, revived.maxHp);
+});
+
+test("非战斗阶段清空小怪，避免下回合残留", () => {
+  const { room, actors } = createFight();
+  assert.equal(
+    actors.getSnapshot().filter((actor) => actor.kind === "monster").length,
+    6,
+  );
+
+  actors.sync(room.getSnapshot(), [
+    {
+      type: "phase_changed",
+      phase: "INTERMISSION",
+      round: 1,
+      atMs: 20_000,
+      endsAtMs: null,
+    },
+  ]);
+  assert.equal(
+    actors.getSnapshot().filter((actor) => actor.kind === "monster").length,
+    0,
+  );
 });
 

@@ -177,6 +177,28 @@ interface LocalMotionState {
 }
 
 const MAX_ACTOR_SLOTS = 10;
+/** 小怪渲染槽位数量，与地图 spawners 的总 count 对齐（2 组 × 3 只）。 */
+const MAX_MONSTER_SLOTS = 6;
+/**
+ * 模型建模时正面朝 +Z，而玩法约定的前向是 -Z，
+ * 因此在 yaw 基础上补半圈，否则角色会「倒着跑」、枪口对着镜头。
+ */
+const MODEL_YAW_OFFSET = Math.PI;
+
+/** 按 kind 取第 index 个 Actor，避免玩家与小怪互相挤占槽位。 */
+function pickActor(
+  actors: ActorSnapshot[],
+  kind: "player" | "monster",
+  index: number,
+): ActorSnapshot | undefined {
+  let seen = 0;
+  for (const actor of actors) {
+    if ((actor.kind ?? "player") !== kind) continue;
+    if (seen === index) return actor;
+    seen += 1;
+  }
+  return undefined;
+}
 
 // React.memo：props 引用永远稳定 → GameScene 永不 re-render
 export const GameScene = React.memo(function GameScene({ sceneStateRef, look, keys }: GameSceneProps) {
@@ -272,6 +294,15 @@ export const GameScene = React.memo(function GameScene({ sceneStateRef, look, ke
             shakeRef={shakeRef}
             localStateRef={localStateRef}
             localPlayerId={sceneStateRef.current.localPlayerId}
+          />
+        ))}
+        {/* 小怪固定槽位：只渲染服务端下发的 kind=monster，位置来自快照插值 */}
+        {Array.from({ length: MAX_MONSTER_SLOTS }).map((_, slotIndex) => (
+          <MonsterSlot
+            key={`monster-slot-${slotIndex}`}
+            slotIndex={slotIndex}
+            sceneStateRef={sceneStateRef}
+            snapHistory={snapHistory}
           />
         ))}
         {/* Effect 组件：useFrame 里处理快照历史 + hitstop + ShotTracer/HitSpark/Stomp/Breath 动态对象 */}
@@ -1044,7 +1075,7 @@ function ActorSlot(props: {
   useFrame(() => {
     if (!group.current) return;
     const sid = sceneStateRef.current;
-    const actor = sid.actors[slotIndex];
+    const actor = pickActor(sid.actors, "player", slotIndex);
 
     if (!actor) {
       group.current.visible = false;
@@ -1057,7 +1088,7 @@ function ActorSlot(props: {
     if (isLocal) {
       // 本地角色：从 localStateRef 拿位置（单一真值）
       group.current.position.copy(localStateRef.current.pos);
-      group.current.rotation.y = look.current.yaw;
+      group.current.rotation.y = look.current.yaw + MODEL_YAW_OFFSET;
     } else {
       // 远端角色：快照插值
       const snap = snapHistory.current;
@@ -1080,14 +1111,14 @@ function ActorSlot(props: {
           let yawDiff = actorB.yaw - actorA.yaw;
           while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
           while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-          group.current.rotation.y = actorA.yaw + yawDiff * t;
+          group.current.rotation.y = actorA.yaw + yawDiff * t + MODEL_YAW_OFFSET;
         } else {
           group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
-          group.current.rotation.y = actor.yaw;
+          group.current.rotation.y = actor.yaw + MODEL_YAW_OFFSET;
         }
       } else {
         group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
-        group.current.rotation.y = actor.yaw;
+        group.current.rotation.y = actor.yaw + MODEL_YAW_OFFSET;
       }
     }
 
@@ -1301,6 +1332,167 @@ function ActorSlot(props: {
         <mesh ref={muzzleRef} position={[0, 0.015, 0.62]} visible={false}>
           <sphereGeometry args={[0.16, 8, 6]} />
           <meshBasicMaterial color="#ffe9a8" transparent opacity={0.9} depthWrite={false} />
+        </mesh>
+      </group>
+    </group>
+  );
+}
+
+/* ========================================================================= */
+/* MonsterSlot — AI 小怪固定槽位                                              */
+/* 模型正面同样按 +Z 建模，渲染时补半圈；只消费快照，不参与任何决策            */
+/* ========================================================================= */
+
+function MonsterSlot(props: {
+  slotIndex: number;
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
+  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
+}) {
+  const { slotIndex, sceneStateRef, snapHistory } = props;
+  const group = useRef<THREE.Group>(null);
+  const bodyRef = useRef<THREE.Group>(null);
+  const eyesRef = useRef<THREE.Group>(null);
+  /** 上一帧血量，用于识别「刚被打中」 */
+  const lastHpRef = useRef(-1);
+  const flashUntilRef = useRef(0);
+
+  useFrame(() => {
+    if (!group.current) return;
+    const sid = sceneStateRef.current;
+    const monster = pickActor(sid.actors, "monster", slotIndex);
+    if (!monster || monster.hp <= 0) {
+      group.current.visible = false;
+      return;
+    }
+    group.current.visible = true;
+
+    let speed = Math.hypot(monster.velocity.x, monster.velocity.z);
+    const snap = snapHistory.current;
+    if (snap.length >= 2) {
+      const a = snap[snap.length - 2]!;
+      const b = snap[snap.length - 1]!;
+      const actorA = a.actors.get(monster.playerId);
+      const actorB = b.actors.get(monster.playerId);
+      if (actorA && actorB) {
+        const now = performance.now();
+        const elapsed = now - a.receivedAt;
+        const interval = Math.max(1, b.receivedAt - a.receivedAt);
+        let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
+        t = Math.max(0, Math.min(1, t));
+        group.current.position.set(
+          actorA.position.x + (actorB.position.x - actorA.position.x) * t,
+          actorA.position.y + (actorB.position.y - actorA.position.y) * t,
+          actorA.position.z + (actorB.position.z - actorA.position.z) * t,
+        );
+        let yawDiff = actorB.yaw - actorA.yaw;
+        while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+        while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+        group.current.rotation.y = actorA.yaw + yawDiff * t + MODEL_YAW_OFFSET;
+        speed = Math.hypot(actorB.velocity.x, actorB.velocity.z);
+      } else {
+        group.current.position.set(monster.position.x, monster.position.y, monster.position.z);
+        group.current.rotation.y = monster.yaw + MODEL_YAW_OFFSET;
+      }
+    } else {
+      group.current.position.set(monster.position.x, monster.position.y, monster.position.z);
+      group.current.rotation.y = monster.yaw + MODEL_YAW_OFFSET;
+    }
+
+    // 受击瞬间让红眼熄灭一下，配合命中火星形成「打中了」的读数
+    if (lastHpRef.current >= 0 && monster.hp < lastHpRef.current) {
+      flashUntilRef.current = performance.now() + 90;
+    }
+    lastHpRef.current = monster.hp;
+    if (eyesRef.current) {
+      eyesRef.current.visible = performance.now() >= flashUntilRef.current;
+    }
+
+    // 移动时躯体起伏 + 前倾；静止时缓慢呼吸，避免像被钉住的模型
+    const time = performance.now() / 1000;
+    if (bodyRef.current) {
+      const moving = speed > 0.4;
+      bodyRef.current.position.y = moving
+        ? Math.abs(Math.sin(time * 9)) * Math.min(0.09, speed * 0.028)
+        : Math.sin(time * 2.2) * 0.02;
+      bodyRef.current.rotation.x = -Math.min(0.22, speed * 0.05);
+    }
+  });
+
+  return (
+    <group ref={group} visible={false}>
+      {/* 地面红环：远处一眼区分敌我 */}
+      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.03, 0]}>
+        <ringGeometry args={[0.5, 0.72, 20]} />
+        <meshBasicMaterial color="#ff3b30" transparent opacity={0.22} depthWrite={false} />
+      </mesh>
+      <group ref={bodyRef}>
+        {/* 双腿：短粗，压低重心 */}
+        <mesh castShadow position={[-0.18, 0.26, 0]}>
+          <capsuleGeometry args={[0.12, 0.3, 2, 6]} />
+          <meshStandardMaterial color="#1b2023" roughness={0.95} />
+        </mesh>
+        <mesh castShadow position={[0.18, 0.26, 0]}>
+          <capsuleGeometry args={[0.12, 0.3, 2, 6]} />
+          <meshStandardMaterial color="#1b2023" roughness={0.95} />
+        </mesh>
+        {/* 躯干：前倾的深色躯体 */}
+        <mesh castShadow position={[0, 0.82, 0]}>
+          <capsuleGeometry args={[0.33, 0.62, 3, 8]} />
+          <meshStandardMaterial color="#2c3236" roughness={0.92} />
+        </mesh>
+        {/* 背甲 */}
+        <mesh castShadow position={[0, 1.02, -0.14]} rotation={[0.25, 0, 0]}>
+          <boxGeometry args={[0.56, 0.34, 0.3]} />
+          <meshStandardMaterial color="#1d2225" roughness={0.85} metalness={0.15} />
+        </mesh>
+        {/* 头 */}
+        <mesh castShadow position={[0, 1.32, 0.1]}>
+          <sphereGeometry args={[0.26, 10, 8]} />
+          <meshStandardMaterial color="#363d42" roughness={0.88} />
+        </mesh>
+        {/* 下颚 */}
+        <mesh castShadow position={[0, 1.2, 0.26]}>
+          <boxGeometry args={[0.24, 0.12, 0.16]} />
+          <meshStandardMaterial color="#d8cfbd" roughness={0.6} />
+        </mesh>
+        {/* 红眼（受击时短暂熄灭） */}
+        <group ref={eyesRef} position={[0, 1.36, 0.28]}>
+          <mesh position={[-0.1, 0, 0]}>
+            <sphereGeometry args={[0.055, 8, 6]} />
+            <meshStandardMaterial
+              color="#ff3b30"
+              emissive="#ff3b30"
+              emissiveIntensity={2.6}
+              roughness={0.2}
+            />
+          </mesh>
+          <mesh position={[0.1, 0, 0]}>
+            <sphereGeometry args={[0.055, 8, 6]} />
+            <meshStandardMaterial
+              color="#ff3b30"
+              emissive="#ff3b30"
+              emissiveIntensity={2.6}
+              roughness={0.2}
+            />
+          </mesh>
+        </group>
+        {/* 双臂前伸，形成扑抓姿态 */}
+        <mesh castShadow position={[-0.38, 0.92, 0.22]} rotation={[1.05, 0, 0.2]}>
+          <boxGeometry args={[0.12, 0.5, 0.12]} />
+          <meshStandardMaterial color="#262c30" roughness={0.9} />
+        </mesh>
+        <mesh castShadow position={[0.38, 0.92, 0.22]} rotation={[1.05, 0, -0.2]}>
+          <boxGeometry args={[0.12, 0.5, 0.12]} />
+          <meshStandardMaterial color="#262c30" roughness={0.9} />
+        </mesh>
+        {/* 爪尖 */}
+        <mesh castShadow position={[-0.4, 0.78, 0.5]}>
+          <coneGeometry args={[0.07, 0.18, 6]} />
+          <meshStandardMaterial color="#c9c2b2" roughness={0.45} metalness={0.3} />
+        </mesh>
+        <mesh castShadow position={[0.4, 0.78, 0.5]}>
+          <coneGeometry args={[0.07, 0.18, 6]} />
+          <meshStandardMaterial color="#c9c2b2" roughness={0.45} metalness={0.3} />
         </mesh>
       </group>
     </group>

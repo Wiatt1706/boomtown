@@ -75,6 +75,40 @@ export const MOVEMENT = {
   INPUT_TIMEOUT_MS: 250,
 } as const;
 
+/**
+ * AI 小怪参数：服务端权威决策，客户端只按 kind 渲染。
+ * 数值目标——单个守卫用手枪（34 伤害）两枪打死一只，站着不动约 15 秒被贴死。
+ */
+export const MONSTER = {
+  /** 侦测半径（米） */
+  SENSE_RADIUS_M: 18,
+  /** 视锥半角（弧度）：约 100°，只漏掉正后方 */
+  SENSE_HALF_ANGLE_RAD: Math.PI * 0.55,
+  /** 贴身必察觉距离，避免从背后贴脸却看不见 */
+  SENSE_NEAR_M: 4,
+  /** 丢失视线后的追击记忆 */
+  CHASE_MEMORY_MS: 3500,
+  /** 脱战半径：离出生点超过该距离就放弃追击返回 */
+  LEASH_RADIUS_M: 26,
+  PATROL_SPEED_MPS: 1.5,
+  CHASE_SPEED_MPS: 3.4,
+  /** 转向速率（弧度/秒） */
+  TURN_RATE: 7,
+  RADIUS_M: 0.6,
+  MAX_HP: 64,
+  /** 受击判定球心高度与半径 */
+  HIT_CENTER_Y_M: 0.95,
+  HIT_RADIUS_M: 0.8,
+  /** 近战：进入距离即挥击，按间隔扣血 */
+  ATTACK_RANGE_M: 1.9,
+  ATTACK_DAMAGE: 8,
+  ATTACK_INTERVAL_MS: 1200,
+  /** 死亡后复活时间 */
+  RESPAWN_MS: 5000,
+  /** 巡逻半径（相对出生点） */
+  PATROL_RADIUS_M: 5,
+} as const;
+
 /** 二维向量（XZ 平面） */
 export interface Vec2 {
   x: number;
