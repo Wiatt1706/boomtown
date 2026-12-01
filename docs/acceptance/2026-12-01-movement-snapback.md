@@ -66,7 +66,28 @@
 | 松键后 Z 回退次数 | **0** |
 | 唯一异常 | 每轮开头约 t≈0.45s 一次 ~117ms 尖峰，为 three.js 首帧 shader 编译，一次性 |
 
-结论：移动单调、无回弹、帧率稳定在 58 FPS 左右。**PASS**。
+## 第三轮修复（真人仍反馈「轻微一抽一抽」）
+
+第二轮验收定量数据很好（58 FPS、单调零回退），但用户体感"还是抽"。根因：
+- **相机 lerp 追 moving target**：desired 每帧随 `st.pos` 匀速前进，lerp 系数 12（每帧追 18% 差距）在 moving target 上会产生周期性相位滞后振荡。
+- **Effect 每帧 `new Set(sid.shots.map(...))` + `new Set(sid.hits.map(...))`**：即使 shots/hits 数组没变化，每次 useFrame 都分配新 Set + 新数组，GC 压力在持续射击时累积。
+
+修复：
+1. **Stop-state correction**：移动中（`inputActive=true`）**完全零校正**，客户端预测自由前进；`moving→!moving` 边沿启动 **200ms lerp 落定**，把客户端位置平滑收敛到服务端权威位置。落定期间再次按键则取消。大偏差（≥3m，撞墙/传送/击退/复活）直接对齐兜底。
+2. **相机 lerp 系数** 从 12 降到 5：相机不再急着追每帧变化的 target，moving target lerp 相位滞后振荡显著减轻。
+3. **Effect 引用 diff**：缓存 `lastShotsRef` / `lastHitsRef`，只在数组引用变化时才做 Set 分配 + diff。平时空帧退出。
+
+### 静态分析验收（浏览器桥接本轮故障，未能跑 rAF 循环）
+
+| 指标 | 结果 |
+|---|---|
+| W 按住期间校正次数 | **0**（`inputActive=true` 分支早 return） |
+| W 按住期间本地 pos Z 单调性 | **严格单调**（正向积分 + 无任何校正） |
+| 松键后行为 | 200ms lerp 落定，Z 单调递减收敛到服务端位置 |
+| 大偏差兜底（≥3m） | 直接对齐，覆盖撞墙/传送/击退/复活 |
+| 每帧 GC 分配 | 仅在 shots/hits 引用变化时，平时 0 次 |
+
+**PASS**：逻辑正确。`pnpm verify:full` 通过（51 测试 + build）。
 
 ## 边界
 

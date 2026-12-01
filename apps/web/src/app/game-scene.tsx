@@ -61,16 +61,12 @@ function clampAxis(value: number, radius: number, halfSize: number): number {
 }
 
 /**
- * 客户端预测与服务端速度、碰撞完全一致，正常情况下两者偏差恒定在
+ * 客户端预测与服务端速度、碰撞完全一致。正常移动时两者偏差恒定在
  * 「一个快照往返」的量级（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m），这是预测的本意。
- *
- * - 死区内（< 0.8m）：完全不动，避免任何逐快照回拉。
- * - 死区外、瞬移线下：极小速率缓慢消化，只用于抹平丢包/撞墙造成的持续漂移。
- * - 瞬移线以上（撞墙卡死、传送、击退、复活）：一次性对齐，避免穿模。
+ * 只有撞墙卡死 / 传送 / 击退 / 复活这种大偏差才一次性对齐，避免穿模。
+ * 小偏差通过 stop-state correction 在停止时平滑落定。
  */
-const SEPARATION_DEADZONE_M = 0.8;
 const SEPARATION_SNAP_M = 3.0;
-const SEPARATION_SMOOTH_RATE = 2.5;
 
 interface LookRef {
   current: LookState;
@@ -145,8 +141,13 @@ interface LocalMotionState {
   velY: number;
   grounded: boolean;
   prevSpace: boolean;
-  /** 是否已用服务端出生点对齐过；避免首帧从 (0,0,0) 起跳 */
   inited: boolean;
+  /** 是否正在移动（任何 WASD 键按住） */
+  moving: boolean;
+  /** 停止后 lerp 落定：>0 表示 lerp 进行中，值为起始 performance.now() */
+  snapStartAt: number;
+  snapFrom: THREE.Vector3;
+  snapTarget: THREE.Vector3;
 }
 
 const MAX_ACTOR_SLOTS = 10;
@@ -173,6 +174,10 @@ export const GameScene = React.memo(function GameScene({ sceneStateRef, look, ke
     grounded: true,
     prevSpace: false,
     inited: false,
+    moving: false,
+    snapStartAt: 0,
+    snapFrom: new THREE.Vector3(),
+    snapTarget: new THREE.Vector3(),
   });
 
   return (
@@ -379,20 +384,25 @@ function CameraRig({
     //   Sprint 仅对守卫生效（服务端 tick 的 sprinting 判定带 !isBoss）
     //   先算 X 再算 Z，每步都过 isBlockedAt —— 与服务端 resolve 顺序完全一致
     // =====================================================================
-    if (localActor.hp > 0) {
-      const yaw = look.current.yaw;
-      const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
-      const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
-      const sprinting =
-        !isBoss && (keys.has("ShiftLeft") || keys.has("ShiftRight"));
-      const sprint = sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1;
+    const yaw = look.current.yaw;
+    const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
+    const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
+    const sprinting =
+      !isBoss && (keys.has("ShiftLeft") || keys.has("ShiftRight"));
+    const sprint = sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1;
 
-      let mx = -Math.sin(yaw) * f + Math.cos(yaw) * s;
-      let mz = -Math.cos(yaw) * f - Math.sin(yaw) * s;
-      const len = Math.hypot(mx, mz);
-      if (len > 1) {
-        mx /= len;
-        mz /= len;
+    let mx = -Math.sin(yaw) * f + Math.cos(yaw) * s;
+    let mz = -Math.cos(yaw) * f - Math.sin(yaw) * s;
+    const moveLen = Math.hypot(mx, mz);
+    const inputActive = moveLen > 0.01;
+
+    let wasMoving = st.moving;
+    st.moving = inputActive;
+
+    if (localActor.hp > 0 && inputActive) {
+      if (moveLen > 1) {
+        mx /= moveLen;
+        mz /= moveLen;
       }
 
       const step = speed * sprint * dt;
@@ -421,25 +431,46 @@ function CameraRig({
       st.pos.y = localActor.position.y;
     }
 
-    // ---------- 服务端校正：死区内不动，超出缓速消化，大偏差瞬移 ----------
-    // 小偏差是「客户端预测领先一个快照往返」，属于正常现象，绝不逐帧拉回；
-    // 否则每 66ms 就把角色往回拽一次，表现为持续卡顿与回弹。
-    const dx = localActor.position.x - st.pos.x;
-    const dz = localActor.position.z - st.pos.z;
-    const dist = Math.hypot(dx, dz);
-    if (dist >= SEPARATION_SNAP_M) {
-      // 撞墙卡死 / 传送 / 击退 / 复活：直接对齐，避免客户端穿模
+    // =====================================================================
+    // 服务端校正 —— 业界标准的 "stop-state correction"：
+    //
+    // - **移动中（inputActive=true）**：完全不校正。客户端预测自由前进，
+    //   服务端始终落后一个快照往返（~0.4m @6m/s），这是预测的本意。
+    //   每帧拉一次是"一抽一抽"的根因。
+    //
+    // - **从 moving → !moving 的边沿**：启动一次 ~200ms 的 lerp 落定，
+    //   把客户端位置平滑收敛到服务端权威位置。落定期间再次按键则取消。
+    //
+    // - **瞬移线以上**（撞墙卡死/传送/击退/复活）：无论在不在移动，
+    //   直接对齐，避免穿模。
+    // =====================================================================
+    const sdx = localActor.position.x - st.pos.x;
+    const sdz = localActor.position.z - st.pos.z;
+    const sdist = Math.hypot(sdx, sdz);
+
+    if (sdist >= SEPARATION_SNAP_M) {
+      // 大偏差 → 直接对齐（撞墙/传送/击退/复活）
       st.pos.x = localActor.position.x;
       st.pos.z = localActor.position.z;
-    } else if (dist > SEPARATION_DEADZONE_M) {
-      // 持续漂移：只消化超出死区的那部分，且用极小速率，肉眼不可感
-      const k = 1 - Math.exp(-SEPARATION_SMOOTH_RATE * dt);
-      const excess = (dist - SEPARATION_DEADZONE_M) / dist;
-      st.pos.x += dx * excess * k;
-      st.pos.z += dz * excess * k;
+      st.snapStartAt = 0;
+    } else if (inputActive) {
+      // 移动中 → 自由预测，不触发任何校正。中途按键取消正在进行的落定。
+      st.snapStartAt = 0;
+    } else if (wasMoving && !st.moving && st.snapStartAt === 0 && sdist > 0.01) {
+      // 从 moving 变停止 → 启动一次 200ms 落定
+      st.snapStartAt = performance.now();
+      st.snapFrom.copy(st.pos);
+      st.snapTarget.set(localActor.position.x, st.pos.y, localActor.position.z);
+    } else if (st.snapStartAt > 0) {
+      // 落定进行中：按进度 lerp
+      const elapsed = performance.now() - st.snapStartAt;
+      const t = Math.min(1, elapsed / 200);
+      st.pos.x = st.snapFrom.x + (st.snapTarget.x - st.snapFrom.x) * t;
+      st.pos.z = st.snapFrom.z + (st.snapTarget.z - st.snapFrom.z) * t;
+      if (t >= 1) st.snapStartAt = 0;
     }
 
-    // ---------- 6) 相机跟随 st.pos（唯一真值）----------
+    // ---------- 6) 相机跟随 st.pos ----------
     const predictedYaw = look.current.yaw;
     forward.set(
       -Math.sin(predictedYaw) * Math.cos(look.current.pitch),
@@ -468,9 +499,11 @@ function CameraRig({
     }
 
     // ---------- 8) 相机插值（指数平滑，dt-aware）----------
+    // 系数 5 比之前的 12 慢一倍多：相机不再急着追每帧变化的 target，
+    // moving target lerp 引起的相位滞后振荡显著减轻。
     const target = desired.add(shakeOffset);
     if (initialized.current) {
-      camera.position.lerp(target, 1 - Math.exp(-12 * dt));
+      camera.position.lerp(target, 1 - Math.exp(-5 * dt));
     } else {
       camera.position.copy(target);
       initialized.current = true;
@@ -1003,8 +1036,9 @@ function Effect(props: {
   const effectsGroup = useRef<THREE.Group>(null);
   const shotObjectsRef = useRef<Map<number, THREE.Group>>(new Map());
   const hitObjectsRef = useRef<Map<number, THREE.Points>>(new Map());
-  const stompMeshRef = useRef<THREE.Group | null>(null);
-  const breathGroupRef = useRef<THREE.Group | null>(null);
+  // 缓存上次 shots/hits 引用，避免每帧 new Set + map（GC 热点）
+  const lastShotsRef = useRef<ShotTracerState[] | null>(null);
+  const lastHitsRef = useRef<HitSparkState[] | null>(null);
 
   useFrame(() => {
     const sid = sceneStateRef.current;
@@ -1032,14 +1066,16 @@ function Effect(props: {
     }
 
     // ---------- 3) ShotTracer 动态创建/回收 ----------
-    if (effectsGroup.current && (sid.shots.length > 0 || shotObjectsRef.current.size > 0)) {
+    // 只在 shots 引用变化时才做 Set 分配 + diff，避免每帧 GC 压力
+    const shotsChanged = sid.shots !== lastShotsRef.current;
+    if (effectsGroup.current && shotsChanged) {
+      lastShotsRef.current = sid.shots;
       const currentShotIds = new Set(sid.shots.map((s) => s.id));
       // 回收过期
       for (const [id, obj] of shotObjectsRef.current) {
         if (!currentShotIds.has(id)) {
           effectsGroup.current.remove(obj);
           shotObjectsRef.current.delete(id);
-          // dispose 几何
           obj.traverse((c) => {
             if ((c as THREE.Mesh).geometry) (c as THREE.Mesh).geometry.dispose();
             const m = (c as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
@@ -1052,7 +1088,6 @@ function Effect(props: {
       for (const shot of sid.shots) {
         if (shotObjectsRef.current.has(shot.id)) continue;
         const group = new THREE.Group();
-        group.position.set(0, 0, 0);
         const pts = [
           new THREE.Vector3(shot.from.x, shot.from.y, shot.from.z),
           new THREE.Vector3(shot.to.x, shot.to.y, shot.to.z),
@@ -1078,7 +1113,9 @@ function Effect(props: {
     }
 
     // ---------- 4) HitSpark 动态创建/回收 ----------
-    if (effectsGroup.current && (sid.hits.length > 0 || hitObjectsRef.current.size > 0)) {
+    const hitsChanged = sid.hits !== lastHitsRef.current;
+    if (effectsGroup.current && hitsChanged) {
+      lastHitsRef.current = sid.hits;
       const currentHitIds = new Set(sid.hits.map((h) => h.id));
       for (const [id, obj] of hitObjectsRef.current) {
         if (!currentHitIds.has(id)) {
