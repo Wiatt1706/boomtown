@@ -143,11 +143,28 @@ export function GameScene({
     if (hits.length > shakeRef.current.lastHitCount) {
       shakeRef.current.intensity = 0.45;
       shakeRef.current.time = performance.now();
-      // 命中停顿 ~55ms，制造"啪"的手感；冻结期间所有 useFrame 早 return
       shakeRef.current.frozenUntil = performance.now() + 55;
     }
     shakeRef.current.lastHitCount = hits.length;
   }, [hits.length]);
+
+  // ---------- 单一真值：本地角色的 predicted 位置 ----------
+  // CameraRig（相机跟随 + 预测推进 + 服务端校正）和
+  // ActorMesh（本地角色渲染位置）共享这同一个 Vector3，保证永远同步
+  const localPredictedRef = useRef(new THREE.Vector3());
+  const localPredictedInited = useRef(false);
+  // 当 localActor 刚出现时（首次 join / 重连），初始化 predicted
+  useEffect(() => {
+    if (!localActor) return;
+    if (!localPredictedInited.current) {
+      localPredictedRef.current.set(
+        localActor.position.x,
+        localActor.position.y,
+        localActor.position.z,
+      );
+      localPredictedInited.current = true;
+    }
+  }, [localActor?.position.x, localActor?.position.y, localActor?.position.z, localActor?.playerId]);
 
   // ---------- 低血量 vignette 强度 ----------
   const vignetteAlpha = useMemo(() => {
@@ -196,6 +213,7 @@ export function GameScene({
           keys={keys}
           isBoss={localActor?.playerId === room?.bossId}
           shakeRef={shakeRef}
+          localPredicted={localPredictedRef}
         />
         <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
           <planeGeometry args={[TOWN_SQUARE.world.area.width, TOWN_SQUARE.world.area.depth]} />
@@ -234,6 +252,7 @@ export function GameScene({
               isLocalBoss={actor.playerId === room?.bossId && actor.playerId === localPlayerId}
               snapHistory={snapHistory}
               hitstopRef={shakeRef}
+              localPredicted={actor.playerId === localPlayerId ? localPredictedRef.current : null}
             />
           );
         })}
@@ -352,38 +371,37 @@ function CameraRig({
   keys,
   isBoss,
   shakeRef,
+  localPredicted,
 }: {
   actor: ActorSnapshot | undefined;
   look: LookRef;
   keys: Set<string>;
   isBoss: boolean;
   shakeRef: HitstopRef;
+  /**
+   * 单一真值：本地角色的预测位置。CameraRig（每帧推进）和
+   * ActorMesh（直接 render）共享这个 Vector3，保证角色和相机永远同步。
+   */
+  localPredicted: React.MutableRefObject<THREE.Vector3>;
 }) {
   const focus = useMemo(() => new THREE.Vector3(), []);
   const forward = useMemo(() => new THREE.Vector3(), []);
   const desired = useMemo(() => new THREE.Vector3(), []);
   const shakeOffset = useMemo(() => new THREE.Vector3(), []);
   const initialized = useRef(false);
-  // 本地预测位置 —— 初始化为服务端快照，之后每帧用输入推进
-  const predicted = useRef(new THREE.Vector3());
-  const lastServerPos = useRef(new THREE.Vector3());
-  const serverCorrection = useRef(new THREE.Vector3());
-  const hasInitialPos = useRef(false);
+  // 复用的服务端校正临时变量
+  const errVec = useMemo(() => new THREE.Vector3(), []);
 
-  // MOVEMENT 参数
   const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
 
   useFrame(({ camera }, delta) => {
     if (!actor) return;
-    // hitstop：命中后短暂冻结，让命中"啪"一下有重量感
+    // hitstop：冻结本地预测和相机跟随（但相机 lerp 不跳过，只是不改变 target）
     if (performance.now() < shakeRef.current.frozenUntil) return;
 
-    // ---------- 本地输入预测：每帧推进 predicted ----------
-    if (!hasInitialPos.current) {
-      predicted.current.set(actor.position.x, actor.position.y, actor.position.z);
-      lastServerPos.current.copy(predicted.current);
-      hasInitialPos.current = true;
-    } else {
+    // ---------- 1) 本地输入预测：每帧用 keys + look 推进 localPredicted ----------
+    // 只在"活着"时预测移动（服务端权威判断 hp > 0）
+    if (actor.hp > 0) {
       const yaw = look.current.yaw;
       const forwardVec = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
       const rightVec = { x: Math.cos(yaw), z: -Math.sin(yaw) };
@@ -391,30 +409,42 @@ function CameraRig({
       const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
       const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
       const dt = Math.min(delta, 0.05);
-      // 只走 XZ 平面
-      predicted.current.x += (forwardVec.x * f + rightVec.x * s) * speed * sprint * dt;
-      predicted.current.z += (forwardVec.z * f + rightVec.z * s) * speed * sprint * dt;
+      localPredicted.current.x += (forwardVec.x * f + rightVec.x * s) * speed * sprint * dt;
+      localPredicted.current.z += (forwardVec.z * f + rightVec.z * s) * speed * sprint * dt;
     }
 
-    // ---------- 服务端校正：快照到达时 soft lerp 回 predicted ----------
-    // ActorMesh 用的是 predicted 作为本地角色位置，这里只负责把相机跟随 predicted
-    // 快照校正发生在 ActorMesh.useFrame 里
+    // ---------- 2) 服务端校正：soft lerp 到权威位置 ----------
+    // 用误差向量 .set().sub()，避免每帧 new Vector3
+    errVec.set(actor.position.x - localPredicted.current.x, 0, actor.position.z - localPredicted.current.z);
+    const distanceError = errVec.length();
+    if (distanceError > 0.35) {
+      // 大跳（传送/击退/复活）：直接吸附，丢弃本地预测
+      localPredicted.current.set(actor.position.x, actor.position.y, actor.position.z);
+    } else if (distanceError > 0.04) {
+      // 小误差（lag 漂移）：以 ~8Hz 速率拉回
+      const alpha = 1 - Math.exp(-8 * Math.min(delta, 0.05));
+      localPredicted.current.x += errVec.x * alpha;
+      localPredicted.current.z += errVec.z * alpha;
+    }
 
-    // ---------- 相机跟随 predicted（而不是 actor.position）----------
+    // ---------- 3) 相机跟随 localPredicted（单一真值）----------
     const predictedYaw = look.current.yaw;
+    // 相机前向向量（水平分量跟随 yaw，俯仰用 pitch）
+    const horizonYaw = predictedYaw;
     forward.set(
-      -Math.sin(predictedYaw) * Math.cos(look.current.pitch),
+      -Math.sin(horizonYaw) * Math.cos(look.current.pitch),
       Math.sin(look.current.pitch),
-      -Math.cos(predictedYaw) * Math.cos(look.current.pitch),
+      -Math.cos(horizonYaw) * Math.cos(look.current.pitch),
     );
-    focus.set(predicted.current.x, 1.9, predicted.current.z);
+    // 第三人称相机位置：从 predicted 后方偏移 CAMERA_DISTANCE
+    focus.set(localPredicted.current.x, 1.9, localPredicted.current.z);
     desired.set(
       focus.x + Math.sin(predictedYaw) * CAMERA_DISTANCE,
       focus.y + CAMERA_HEIGHT,
       focus.z + Math.cos(predictedYaw) * CAMERA_DISTANCE,
     );
 
-    // ---------- 震屏 ----------
+    // ---------- 4) 震屏 ----------
     const shakeAge = (performance.now() - shakeRef.current.time) / 1000;
     if (shakeAge < 0.35 && shakeRef.current.intensity > 0) {
       const falloff = Math.exp(-shakeAge * 10);
@@ -427,14 +457,17 @@ function CameraRig({
       shakeOffset.set(0, 0, 0);
     }
 
+    // ---------- 5) 相机插值 ----------
+    const target = desired.add(shakeOffset);
     if (initialized.current) {
-      camera.position.lerp(desired.add(shakeOffset), 1 - Math.exp(-12 * delta));
+      // 指数平滑 lerp，系数跟 deltaTime 绑定（60fps: 0.18, 30fps: 0.33）
+      camera.position.lerp(target, 1 - Math.exp(-12 * delta));
     } else {
-      camera.position.copy(desired).add(shakeOffset);
+      camera.position.copy(target);
       initialized.current = true;
     }
-    focus.addScaledVector(forward, 10);
-    camera.lookAt(focus);
+    // lookAt 沿 forward 方向看远 10m
+    camera.lookAt(focus.addScaledVector(forward, 10));
   });
 
   return null;
@@ -865,6 +898,7 @@ function ActorMesh({
   isLocalBoss,
   snapHistory,
   hitstopRef,
+  localPredicted,
 }: {
   actor: ActorSnapshot;
   role: "boss" | "guard" | "spectator";
@@ -875,58 +909,25 @@ function ActorMesh({
   isLocalBoss: boolean;
   snapHistory: React.MutableRefObject<SnapshotFrame[]>;
   hitstopRef: HitstopRef;
+  /** 本地角色：共享的单一真值 predicted；远端角色传 null */
+  localPredicted: THREE.Vector3 | null;
 }) {
   const group = useRef<THREE.Group>(null);
-
-  // 本地预测位置（每个 ActorMesh 实例都有自己的 predicted，但只有 isLocal 的会被 CameraRig 读取）
-  const predicted = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
-  const serverAnchor = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
-  const hasInit = useRef(false);
-
-  const speed = role === "boss" ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
+  // 远端角色自己的插值位置（不与本地角色相关）
+  const remotePredicted = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
 
   useEffect(() => {
-    predicted.current.set(actor.position.x, actor.position.y, actor.position.z);
-    serverAnchor.current.copy(predicted.current);
-    hasInit.current = true;
-  }, []);
+    remotePredicted.current.set(actor.position.x, actor.position.y, actor.position.z);
+  }, [actor.playerId]);
 
   useFrame((_, delta) => {
     if (!group.current) return;
-    // hitstop：冻结本地预测和远端插值，让整局"啪"一下停住
     if (performance.now() < hitstopRef.current.frozenUntil) return;
-    const dt = Math.min(delta, 0.05);
     const snap = snapHistory.current;
 
-    if (isLocal) {
-      // ---------- 本地 Actor：输入预测 ----------
-      const yaw = look.current.yaw;
-      const forwardVec = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
-      const rightVec = { x: Math.cos(yaw), z: -Math.sin(yaw) };
-      const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
-      const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
-      const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
-      // 只在"活着"时预测移动（服务端权威判断 hp > 0）
-      if (actor.hp > 0) {
-        predicted.current.x += (forwardVec.x * f + rightVec.x * s) * speed * sprint * dt;
-        predicted.current.z += (forwardVec.z * f + rightVec.z * s) * speed * sprint * dt;
-      }
-      // ---------- 服务端校正 ----------
-      // 服务端快照返回的权威位置；计算误差，soft lerp 回拉
-      const errX = actor.position.x - predicted.current.x;
-      const errZ = actor.position.z - predicted.current.z;
-      const distanceError = Math.hypot(errX, errZ);
-      if (distanceError > 0.3) {
-        // 大跳（可能传送/被击退/复活）：直接吸附
-        predicted.current.x = actor.position.x;
-        predicted.current.z = actor.position.z;
-      } else if (distanceError > 0.03) {
-        // 小误差（lag 导致的漂移）：以 ~10Hz 的速率拉回
-        const alpha = 1 - Math.exp(-8 * dt);
-        predicted.current.x += errX * alpha;
-        predicted.current.z += errZ * alpha;
-      }
-      group.current.position.copy(predicted.current);
+    if (isLocal && localPredicted) {
+      // ---------- 本地 Actor：直接用共享的单一真值（CameraRig 每帧推进）----------
+      group.current.position.copy(localPredicted);
       group.current.rotation.y = look.current.yaw;
     } else {
       // ---------- 远端 Actor：快照插值 ----------
@@ -939,22 +940,19 @@ function ActorMesh({
           const now = performance.now();
           const elapsed = now - a.receivedAt;
           const interval = Math.max(1, b.receivedAt - a.receivedAt);
-          // INTERP_DELAY_MS 让插值落后 100ms，平滑抖动
           let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
           t = Math.max(0, Math.min(1, t));
-          predicted.current.set(
+          remotePredicted.current.set(
             actorA.position.x + (actorB.position.x - actorA.position.x) * t,
             actorA.position.y + (actorB.position.y - actorA.position.y) * t,
             actorA.position.z + (actorB.position.z - actorA.position.z) * t,
           );
-          group.current.position.copy(predicted.current);
-          // yaw 也插值（远端玩家转向更自然）
+          group.current.position.copy(remotePredicted.current);
           let yawDiff = actorB.yaw - actorA.yaw;
           while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
           while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
           group.current.rotation.y = actorA.yaw + yawDiff * t;
         } else {
-          // 不在最新两帧里（刚入场）：直接放 actor.position
           group.current.position.copy(actor.position);
           group.current.rotation.y = actor.yaw;
         }
