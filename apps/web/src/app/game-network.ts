@@ -69,6 +69,17 @@ interface NetworkCallbacks {
 const STORAGE_PREFIX = "boomtown.movement.v1";
 const LOOK_SENSITIVITY = 0.0022;
 
+/**
+ * 局域网 IP + HTTP 属于非安全上下文，crypto.randomUUID 不存在；
+ * 用 getRandomValues 生成同格式 UUID 兜底，保证局域网设备也能开局。
+ */
+function createClientId(): string {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 /** geckos.io 浏览器会话；刷新当前标签页时保留身份和重连凭证。 */
 export class GameNetwork {
   private readonly callbacks: NetworkCallbacks;
@@ -100,8 +111,8 @@ export class GameNetwork {
   }
 
   start(): void {
-    this.playerId = this.restore("playerId") ?? crypto.randomUUID();
-    this.sessionToken = this.restore("sessionToken") ?? crypto.randomUUID();
+    this.playerId = this.restore("playerId") ?? createClientId();
+    this.sessionToken = this.restore("sessionToken") ?? createClientId();
     this.reconnectToken = this.restore("reconnectToken");
     sessionStorage.setItem(`${STORAGE_PREFIX}.playerId`, this.playerId);
     sessionStorage.setItem(`${STORAGE_PREFIX}.sessionToken`, this.sessionToken);
@@ -132,7 +143,7 @@ export class GameNetwork {
     if (this.retryHandle !== null) window.clearTimeout(this.retryHandle);
     this.inputHandle = null;
     this.retryHandle = null;
-    this.channel?.close();
+    this.closeChannel(this.channel);
     this.channel = null;
   }
 
@@ -326,9 +337,21 @@ export class GameNetwork {
       this.retryHandle = null;
       const previous = this.channel;
       this.channel = null;
-      previous?.close();
+      this.closeChannel(previous);
       this.connect();
     }, delayMs);
+  }
+
+  /**
+   * geckos 通道在握手未完成时内部对象可能为空，close() 会抛异常；
+   * 重连流程不能被这个异常打断，否则会永远停在「重连中」。
+   */
+  private closeChannel(channel: ClientChannel | null): void {
+    try {
+      channel?.close();
+    } catch {
+      // 通道本就不可用，忽略
+    }
   }
 
   private isCurrent(channel: ClientChannel): boolean {
