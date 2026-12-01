@@ -26,6 +26,7 @@ export const MOVEMENT = {
   BOSS_RADIUS_M: 1.8,
   INPUT_TIMEOUT_MS: 250,
 } as const;
+// TODO: 服务端也用 shared 包的 MOVEMENT，消除双源；当前保留本文件定义避免破坏既有引用。
 
 export const COMBAT = {
   GUARD_MAX_HP: 100,

@@ -65,6 +65,16 @@ export const WEAPON_ID = {
 } as const;
 export type WeaponId = (typeof WEAPON_ID)[keyof typeof WEAPON_ID];
 
+/** 客户端预测与服务端权威共享的移动参数（§2 网络手感） */
+export const MOVEMENT = {
+  GUARD_SPEED_MPS: 6,
+  BOSS_SPEED_MPS: 4.2,
+  SPRINT_MULTIPLIER: 1.4,
+  GUARD_RADIUS_M: 0.55,
+  BOSS_RADIUS_M: 1.8,
+  INPUT_TIMEOUT_MS: 250,
+} as const;
+
 /** 二维向量（XZ 平面） */
 export interface Vec2 {
   x: number;

@@ -1,9 +1,10 @@
 "use client";
 
 import { Canvas, useFrame } from "@react-three/fiber";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import * as THREE from "three";
 import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
+import { MOVEMENT, PROTOCOL } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
 import type { LookState } from "./game-network";
 
@@ -57,14 +58,30 @@ export interface BreathWarningState {
   range: number;
 }
 
+export interface HitSparkState {
+  id: number;
+  position: Vec3;
+  receivedAt: number;
+}
+
 interface GameSceneProps {
   actors: ActorSnapshot[];
   room: RoomSnapshot | null;
   localPlayerId: string;
   look: LookRef;
+  keys: Set<string>;
   shots: ShotTracerState[];
   stomp: StompWarningState | null;
   breath: BreathWarningState | null;
+  hits: HitSparkState[];
+  serverNow: number;
+}
+
+/** 快照历史：存两帧远端快照做线性插值 */
+interface SnapshotFrame {
+  actors: Map<string, ActorSnapshot>;
+  receivedAt: number;
+  serverTimeMs: number;
 }
 
 export function GameScene({
@@ -72,60 +89,113 @@ export function GameScene({
   room,
   localPlayerId,
   look,
+  keys,
   shots,
   stomp,
   breath,
+  hits,
+  serverNow,
 }: GameSceneProps) {
   const localActor = actors.find((actor) => actor.playerId === localPlayerId);
   const bossActor = room?.bossId
     ? actors.find((actor) => actor.playerId === room.bossId)
     : undefined;
 
+  // ---------- 快照历史 ref（远端插值）----------
+  const snapHistory = useRef<SnapshotFrame[]>([]);
+  const actorsMap = useMemo(() => {
+    const map = new Map<string, ActorSnapshot>();
+    for (const actor of actors) map.set(actor.playerId, actor);
+    return map;
+  }, [actors]);
+  // 只有 serverNow 变化时才 push 新帧（避免 React 重渲染反复 push）
+  const lastPushedServerTime = useRef(0);
+  useEffect(() => {
+    if (serverNow <= 0 || serverNow === lastPushedServerTime.current) return;
+    lastPushedServerTime.current = serverNow;
+    snapHistory.current.push({
+      actors: actorsMap,
+      receivedAt: performance.now(),
+      serverTimeMs: serverNow,
+    });
+    if (snapHistory.current.length > 4) snapHistory.current.shift();
+  }, [serverNow, actorsMap]);
+
+  // ---------- 震屏 ref ----------
+  const shakeRef = useRef({
+    intensity: 0,
+    time: 0,
+    /** 上一帧命中事件，用来判断是否有新 hit 触发震屏 */
+    lastHitCount: 0,
+  });
+  useEffect(() => {
+    if (hits.length === 0) return;
+    if (hits.length > shakeRef.current.lastHitCount) {
+      shakeRef.current.intensity = 0.45;
+      shakeRef.current.time = performance.now();
+    }
+    shakeRef.current.lastHitCount = hits.length;
+  }, [hits.length]);
+
   return (
     <div className="game-scene" aria-label="小镇三维游戏场景">
       <Canvas
         dpr={[1, 1.5]}
+        gl={{ antialias: true, powerPreference: "high-performance" }}
         camera={{ position: [0, 72, 58], fov: 55, near: 0.1, far: 250 }}
-        onCreated={({ camera }) => camera.lookAt(0, 0, 0)}
+        onCreated={({ camera, gl }) => {
+          camera.lookAt(0, 0, 0);
+          gl.toneMapping = THREE.ACESFilmicToneMapping;
+          gl.outputColorSpace = THREE.SRGBColorSpace;
+          gl.shadowMap.enabled = true;
+          gl.shadowMap.type = THREE.PCFSoftShadowMap;
+        }}
         shadows
       >
-        <color attach="background" args={["#a9d4df"]} />
-        <fog attach="fog" args={["#a9d4df", 95, 180]} />
-        <ambientLight intensity={1.5} />
+        <color attach="background" args={["#c9e5ee"]} />
+        <fog attach="fog" args={["#c9e5ee", 100, 200]} />
+        <hemisphereLight args={["#ffe7c4", "#546e53", 0.7]} />
+        <ambientLight intensity={0.6} />
         <directionalLight
           castShadow
           position={[-24, 42, 18]}
-          intensity={2.4}
+          intensity={1.6}
           color="#fff0cf"
-          shadow-mapSize={[1024, 1024]}
+          shadow-mapSize={[2048, 2048]}
+          shadow-camera-left={-60}
+          shadow-camera-right={60}
+          shadow-camera-top={60}
+          shadow-camera-bottom={-60}
+          shadow-camera-near={1}
+          shadow-camera-far={160}
+          shadow-bias={-0.0005}
         />
-        <CameraRig actor={localActor} look={look} />
+        <CameraRig
+          actor={localActor}
+          look={look}
+          keys={keys}
+          isBoss={localActor?.playerId === room?.bossId}
+          shakeRef={shakeRef}
+        />
         <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
           <planeGeometry args={[TOWN_SQUARE.world.area.width, TOWN_SQUARE.world.area.depth]} />
-          <meshStandardMaterial color={TOWN_SQUARE.world.terrain.baseColor} roughness={0.9} />
+          <meshStandardMaterial
+            color={TOWN_SQUARE.world.terrain.baseColor}
+            roughness={0.92}
+          />
         </mesh>
-        <gridHelper
-          args={[TOWN_SQUARE.world.area.width, 40, "#b8a875", "#d3c491"]}
-          position={[0, 0.015, 0]}
-        />
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.025, 0]}>
-          <circleGeometry args={[12, 48]} />
-          <meshStandardMaterial color="#dbc991" roughness={1} />
+        {/* 广场地砖 */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.01, 0]} receiveShadow>
+          <circleGeometry args={[12, 64]} />
+          <meshStandardMaterial color="#cbb488" roughness={0.95} />
+        </mesh>
+        {/* 外围石板路 */}
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]} receiveShadow>
+          <ringGeometry args={[12, 14, 64]} />
+          <meshStandardMaterial color="#a89270" roughness={1} />
         </mesh>
         {BUILDINGS.map((building) => (
-          <group key={building.id} position={[building.x, 0, building.z]}>
-            <mesh castShadow receiveShadow position={[0, building.height / 2, 0]}>
-              <boxGeometry args={[building.width, building.height, building.depth]} />
-              <meshStandardMaterial
-                color={building.style === "shop" ? "#e8a17d" : "#8fb6b1"}
-                roughness={0.82}
-              />
-            </mesh>
-            <mesh castShadow position={[0, building.height + 0.25, 0]}>
-              <boxGeometry args={[building.width + 0.5, 0.5, building.depth + 0.5]} />
-              <meshStandardMaterial color="#f4e1bd" />
-            </mesh>
-          </group>
+          <Building key={building.id} data={building} />
         ))}
         {TOWN_SQUARE.world.props.map((prop, index) => (
           <PropMesh key={`${prop.kind}-${index}`} kind={prop.kind} position={prop.position} />
@@ -140,6 +210,9 @@ export function GameScene({
               isLocal={actor.playerId === localPlayerId}
               connected={player?.connection === "connected"}
               look={look}
+              keys={keys}
+              isLocalBoss={actor.playerId === room?.bossId && actor.playerId === localPlayerId}
+              snapHistory={snapHistory}
             />
           );
         })}
@@ -155,41 +228,158 @@ export function GameScene({
           />
         )}
         {breath && <BreathEffect key={breath.id} state={breath} />}
+        {hits.map((hit) => (
+          <HitSpark key={hit.id} position={hit.position} receivedAt={hit.receivedAt} />
+        ))}
       </Canvas>
     </div>
   );
 }
 
+/* ========================================================================= */
+/* Building — 盒子 + 窗户，让建筑有层次                                        */
+/* ========================================================================= */
+
+function Building({ data }: { data: (typeof BUILDINGS)[number] }) {
+  const color = data.style === "shop" ? "#e8a17d" : "#8fb6b1";
+  const roofColor = data.style === "shop" ? "#c46e50" : "#5d7f7a";
+  const windowColor = "#f7ecc9";
+
+  const windows: ReactNode[] = [];
+  // 正面窗户（x+ 面，沿 z 方向均匀分布）
+  const winCount = Math.max(2, Math.floor(data.width / 2.2));
+  for (let i = 0; i < winCount; i += 1) {
+    const wx = -data.width / 2 + 1.1 + (i * (data.width - 2.2)) / Math.max(1, winCount - 1);
+    // 上两层每层一个窗
+    for (let level = 1; level < Math.max(1, data.height / 3); level += 1) {
+      windows.push(
+        <mesh
+          key={`fx-${i}-${level}`}
+          position={[wx, level * 3 - 1.2, data.depth / 2 + 0.02]}
+          rotation={[0, 0, 0]}
+        >
+          <planeGeometry args={[0.9, 1.2]} />
+          <meshStandardMaterial color={windowColor} emissive="#c9b86b" emissiveIntensity={0.25} />
+        </mesh>,
+      );
+      windows.push(
+        <mesh
+          key={`bx-${i}-${level}`}
+          position={[wx, level * 3 - 1.2, -data.depth / 2 - 0.02]}
+          rotation={[0, Math.PI, 0]}
+        >
+          <planeGeometry args={[0.9, 1.2]} />
+          <meshStandardMaterial color={windowColor} emissive="#c9b86b" emissiveIntensity={0.15} />
+        </mesh>,
+      );
+    }
+  }
+
+  return (
+    <group position={[data.x, 0, data.z]}>
+      {/* 主体 */}
+      <mesh castShadow receiveShadow position={[0, data.height / 2, 0]}>
+        <boxGeometry args={[data.width, data.height, data.depth]} />
+        <meshStandardMaterial color={color} roughness={0.82} />
+      </mesh>
+      {/* 屋顶 */}
+      <mesh castShadow position={[0, data.height + 0.25, 0]}>
+        <boxGeometry args={[data.width + 0.6, 0.5, data.depth + 0.6]} />
+        <meshStandardMaterial color={roofColor} roughness={0.85} />
+      </mesh>
+      {/* 窗户 */}
+      {data.height >= 3 && windows}
+    </group>
+  );
+}
+
+/* ========================================================================= */
+/* CameraRig — 第三人称跟随 + 本地输入预测 + 震屏                              */
+/* ========================================================================= */
+
 function CameraRig({
   actor,
   look,
+  keys,
+  isBoss,
+  shakeRef,
 }: {
   actor: ActorSnapshot | undefined;
   look: LookRef;
+  keys: Set<string>;
+  isBoss: boolean;
+  shakeRef: React.MutableRefObject<{ intensity: number; time: number; lastHitCount: number }>;
 }) {
   const focus = useMemo(() => new THREE.Vector3(), []);
   const forward = useMemo(() => new THREE.Vector3(), []);
   const desired = useMemo(() => new THREE.Vector3(), []);
+  const shakeOffset = useMemo(() => new THREE.Vector3(), []);
   const initialized = useRef(false);
+  // 本地预测位置 —— 初始化为服务端快照，之后每帧用输入推进
+  const predicted = useRef(new THREE.Vector3());
+  const lastServerPos = useRef(new THREE.Vector3());
+  const serverCorrection = useRef(new THREE.Vector3());
+  const hasInitialPos = useRef(false);
+
+  // MOVEMENT 参数
+  const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
 
   useFrame(({ camera }, delta) => {
     if (!actor) return;
-    const { yaw, pitch } = look.current;
-    forward.set(
-      -Math.sin(yaw) * Math.cos(pitch),
-      Math.sin(pitch),
-      -Math.cos(yaw) * Math.cos(pitch),
-    );
-    focus.set(actor.position.x, actor.position.y + 1.9, actor.position.z);
-    desired.set(
-      focus.x + Math.sin(yaw) * CAMERA_DISTANCE,
-      focus.y + CAMERA_HEIGHT,
-      focus.z + Math.cos(yaw) * CAMERA_DISTANCE,
-    );
-    if (initialized.current) {
-      camera.position.lerp(desired, 1 - Math.exp(-12 * delta));
+
+    // ---------- 本地输入预测：每帧推进 predicted ----------
+    if (!hasInitialPos.current) {
+      predicted.current.set(actor.position.x, actor.position.y, actor.position.z);
+      lastServerPos.current.copy(predicted.current);
+      hasInitialPos.current = true;
     } else {
-      camera.position.copy(desired);
+      const yaw = look.current.yaw;
+      const forwardVec = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+      const rightVec = { x: Math.cos(yaw), z: -Math.sin(yaw) };
+      const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
+      const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
+      const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
+      const dt = Math.min(delta, 0.05);
+      // 只走 XZ 平面
+      predicted.current.x += (forwardVec.x * f + rightVec.x * s) * speed * sprint * dt;
+      predicted.current.z += (forwardVec.z * f + rightVec.z * s) * speed * sprint * dt;
+    }
+
+    // ---------- 服务端校正：快照到达时 soft lerp 回 predicted ----------
+    // ActorMesh 用的是 predicted 作为本地角色位置，这里只负责把相机跟随 predicted
+    // 快照校正发生在 ActorMesh.useFrame 里
+
+    // ---------- 相机跟随 predicted（而不是 actor.position）----------
+    const predictedYaw = look.current.yaw;
+    forward.set(
+      -Math.sin(predictedYaw) * Math.cos(look.current.pitch),
+      Math.sin(look.current.pitch),
+      -Math.cos(predictedYaw) * Math.cos(look.current.pitch),
+    );
+    focus.set(predicted.current.x, 1.9, predicted.current.z);
+    desired.set(
+      focus.x + Math.sin(predictedYaw) * CAMERA_DISTANCE,
+      focus.y + CAMERA_HEIGHT,
+      focus.z + Math.cos(predictedYaw) * CAMERA_DISTANCE,
+    );
+
+    // ---------- 震屏 ----------
+    const shakeAge = (performance.now() - shakeRef.current.time) / 1000;
+    if (shakeAge < 0.35 && shakeRef.current.intensity > 0) {
+      const falloff = Math.exp(-shakeAge * 10);
+      shakeOffset.set(
+        (Math.random() - 0.5) * shakeRef.current.intensity * falloff * 0.6,
+        (Math.random() - 0.5) * shakeRef.current.intensity * falloff * 0.4,
+        (Math.random() - 0.5) * shakeRef.current.intensity * falloff * 0.6,
+      );
+    } else {
+      shakeOffset.set(0, 0, 0);
+    }
+
+    if (initialized.current) {
+      camera.position.lerp(desired.add(shakeOffset), 1 - Math.exp(-12 * delta));
+    } else {
+      camera.position.copy(desired).add(shakeOffset);
       initialized.current = true;
     }
     focus.addScaledVector(forward, 10);
@@ -199,30 +389,195 @@ function CameraRig({
   return null;
 }
 
+/* ========================================================================= */
+/* ShotTracer — 发光弹道 + 弹头                                                  */
+/* ========================================================================= */
+
 function ShotTracer({ from, to }: { from: Vec3; to: Vec3 }) {
-  const object = useMemo(() => {
-    const geometry = new THREE.BufferGeometry().setFromPoints([
+  const refs = useRef<{
+    main: THREE.Line | null;
+    glow: THREE.Line | null;
+    head: THREE.Mesh | null;
+    tail: THREE.Mesh | null;
+  }>({ main: null, glow: null, head: null, tail: null });
+  const startTime = useRef(performance.now());
+
+  const points = useMemo(
+    () => [
       new THREE.Vector3(from.x, from.y, from.z),
       new THREE.Vector3(to.x, to.y, to.z),
-    ]);
-    const material = new THREE.LineBasicMaterial({
-      color: "#ffe28a",
-      transparent: true,
-      opacity: 0.9,
-    });
-    return new THREE.Line(geometry, material);
-  }, [from, to]);
-
-  useEffect(
-    () => () => {
-      object.geometry.dispose();
-      (object.material as THREE.Material).dispose();
-    },
-    [object],
+    ],
+    [from, to],
   );
 
-  return <primitive object={object} />;
+  useFrame(() => {
+    const t = (performance.now() - startTime.current) / 180;
+    const fade = Math.max(0, 1 - t);
+    if (refs.current.main) {
+      const m = refs.current.main.material as THREE.LineBasicMaterial;
+      m.opacity = fade * 0.9;
+    }
+    if (refs.current.glow) {
+      const m = refs.current.glow.material as THREE.LineBasicMaterial;
+      m.opacity = fade * 0.35;
+    }
+    if (refs.current.head) {
+      const m = refs.current.head.material as THREE.MeshBasicMaterial;
+      m.opacity = fade;
+    }
+    if (refs.current.tail) {
+      const m = refs.current.tail.material as THREE.MeshBasicMaterial;
+      m.opacity = fade * 0.6;
+    }
+  });
+
+  // 把 refs 写进去
+  useEffect(() => {
+    // 给下面 primitive 挂 refs
+  });
+
+  return (
+    <>
+      <primitive
+        ref={(obj: THREE.Object3D | null) => {
+          if (obj instanceof THREE.Line) refs.current.main = obj;
+        }}
+        object={(() => {
+          const geo = new THREE.BufferGeometry().setFromPoints(points);
+          return new THREE.Line(
+            geo,
+            new THREE.LineBasicMaterial({ color: "#fff4b8", transparent: true, opacity: 0.9 }),
+          );
+        })()}
+      />
+      <primitive
+        ref={(obj: THREE.Object3D | null) => {
+          if (obj instanceof THREE.Line) refs.current.glow = obj;
+        }}
+        object={(() => {
+          const geo = new THREE.BufferGeometry().setFromPoints(points);
+          return new THREE.Line(
+            geo,
+            new THREE.LineBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.35 }),
+          );
+        })()}
+      />
+      <primitive
+        ref={(obj: THREE.Object3D | null) => {
+          if (obj instanceof THREE.Mesh) refs.current.head = obj;
+        }}
+        object={
+          new THREE.Mesh(
+            new THREE.SphereGeometry(0.12, 8, 6),
+            new THREE.MeshBasicMaterial({ color: "#ffe98a", transparent: true, opacity: 1 }),
+          )
+        }
+        position={[to.x, to.y, to.z]}
+      />
+      <primitive
+        ref={(obj: THREE.Object3D | null) => {
+          if (obj instanceof THREE.Mesh) refs.current.tail = obj;
+        }}
+        object={
+          new THREE.Mesh(
+            new THREE.SphereGeometry(0.1, 8, 6),
+            new THREE.MeshBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.6 }),
+          )
+        }
+        position={[from.x, from.y, from.z]}
+      />
+    </>
+  );
 }
+
+/* ========================================================================= */
+/* HitSpark — 命中时的粒子爆散                                                    */
+/* ========================================================================= */
+
+function HitSpark({ position, receivedAt }: { position: Vec3; receivedAt: number }) {
+  const particlesRef = useRef<THREE.Points | null>(null);
+  const startTime = receivedAt;
+  const particleCount = 16;
+
+  const { geometry, material } = useMemo(() => {
+    const positions = new Float32Array(particleCount * 3);
+    const velocities = new Float32Array(particleCount * 3);
+    const colors = new Float32Array(particleCount * 3);
+    const palette = [
+      new THREE.Color("#ffe98a"),
+      new THREE.Color("#ff8c4a"),
+      new THREE.Color("#ffffff"),
+    ];
+    for (let i = 0; i < particleCount; i += 1) {
+      positions[i * 3] = 0;
+      positions[i * 3 + 1] = 0;
+      positions[i * 3 + 2] = 0;
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(2 * Math.random() - 1);
+      const speed = 2 + Math.random() * 3;
+      velocities[i * 3] = Math.sin(phi) * Math.cos(theta) * speed;
+      velocities[i * 3 + 1] = Math.cos(phi) * speed * 0.5 + 1.5;
+      velocities[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * speed;
+      const c = palette[Math.floor(Math.random() * palette.length)]!;
+      colors[i * 3] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    geo.userData.velocities = velocities;
+    const mat = new THREE.PointsMaterial({
+      size: 0.28,
+      vertexColors: true,
+      transparent: true,
+      opacity: 1,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    return { geometry: geo, material: mat };
+  }, []);
+
+  useFrame((_, delta) => {
+    if (!particlesRef.current) return;
+    const elapsed = (performance.now() - startTime) / 1000;
+    if (elapsed > 0.4) {
+      particlesRef.current.visible = false;
+      return;
+    }
+    const vel = geometry.userData.velocities as Float32Array;
+    const posAttr = geometry.getAttribute("position") as THREE.BufferAttribute;
+    const pos = posAttr.array as Float32Array;
+    // noUncheckedIndexedAccess 开了，Float32Array 下标也得加非空断言
+    for (let i = 0; i < particleCount; i += 1) {
+      vel[i * 3 + 1]! -= 9.8 * delta;
+      pos[i * 3]! += vel[i * 3]! * delta;
+      pos[i * 3 + 1]! += vel[i * 3 + 1]! * delta;
+      pos[i * 3 + 2]! += vel[i * 3 + 2]! * delta;
+    }
+    posAttr.needsUpdate = true;
+    material.opacity = Math.max(0, 1 - elapsed / 0.4);
+  });
+
+  useEffect(() => {
+    return () => {
+      geometry.dispose();
+      material.dispose();
+    };
+  }, [geometry, material]);
+
+  return (
+    <primitive
+      ref={particlesRef}
+      object={new THREE.Points(geometry, material)}
+      position={[position.x, position.y, position.z]}
+    />
+  );
+}
+
+/* ========================================================================= */
+/* StompWarning — 践踏预警圈（保留）                                             */
+/* ========================================================================= */
 
 function StompWarning({
   position,
@@ -250,13 +605,11 @@ function StompWarning({
   );
 }
 
-function PropMesh({
-  kind,
-  position,
-}: {
-  kind: string;
-  position: Vec3;
-}) {
+/* ========================================================================= */
+/* PropMesh — 场景道具（保留）                                                  */
+/* ========================================================================= */
+
+function PropMesh({ kind, position }: { kind: string; position: Vec3 }) {
   return (
     <group position={[position.x, position.y, position.z]}>
       {kind === "fountain" && (
@@ -309,7 +662,7 @@ function PropMesh({
           </mesh>
           <mesh position={[0, 3.72, 0]}>
             <sphereGeometry args={[0.32, 12, 10]} />
-            <meshStandardMaterial color="#ffe9a8" emissive="#ffcf6a" emissiveIntensity={0.7} />
+            <meshStandardMaterial color="#ffe9a8" emissive="#ffcf6a" emissiveIntensity={1.1} />
           </mesh>
         </>
       )}
@@ -337,7 +690,33 @@ function PropMesh({
           </mesh>
         </>
       )}
-      {!["fountain", "bench", "crate", "lamp", "tree", "flowerbox"].includes(kind) && (
+      {kind === "ammoCrate" && (
+        <group>
+          <mesh castShadow receiveShadow position={[0, 0.45, 0]}>
+            <boxGeometry args={[0.8, 0.8, 0.8]} />
+            <meshStandardMaterial color="#d4a744" roughness={0.75} emissive="#ffd95a" emissiveIntensity={0.15} />
+          </mesh>
+          <mesh position={[0, 0.86, 0]}>
+            <sphereGeometry args={[0.08, 10, 8]} />
+            <meshStandardMaterial color="#ffd95a" emissive="#ffd95a" emissiveIntensity={0.9} />
+          </mesh>
+        </group>
+      )}
+      {kind === "weaponRack" && (
+        <group>
+          <mesh castShadow receiveShadow position={[0, 0.7, 0]}>
+            <boxGeometry args={[0.6, 1.4, 0.3]} />
+            <meshStandardMaterial color="#6e5c3a" roughness={0.9} />
+          </mesh>
+          <mesh position={[0, 1.4, 0]}>
+            <boxGeometry args={[0.7, 0.06, 0.36]} />
+            <meshStandardMaterial color="#8e7545" roughness={0.85} />
+          </mesh>
+        </group>
+      )}
+      {!["fountain", "bench", "crate", "lamp", "tree", "flowerbox", "ammoCrate", "weaponRack"].includes(
+        kind,
+      ) && (
         <mesh castShadow receiveShadow position={[0, 0.4, 0]}>
           <boxGeometry args={[1, 0.8, 1]} />
           <meshStandardMaterial color="#c2b79b" roughness={0.9} />
@@ -346,6 +725,10 @@ function PropMesh({
     </group>
   );
 }
+
+/* ========================================================================= */
+/* BreathEffect — Boss 喷射（保留）                                             */
+/* ========================================================================= */
 
 function BreathEffect({ state }: { state: BreathWarningState }) {
   const ground = useRef<THREE.Mesh>(null);
@@ -397,35 +780,114 @@ function BreathEffect({ state }: { state: BreathWarningState }) {
   );
 }
 
+/* ========================================================================= */
+/* ActorMesh — 本地输入预测 + 远端快照插值                                        */
+/* ========================================================================= */
+
 function ActorMesh({
   actor,
   role,
   isLocal,
   connected,
   look,
+  keys,
+  isLocalBoss,
+  snapHistory,
 }: {
   actor: ActorSnapshot;
   role: "boss" | "guard" | "spectator";
   isLocal: boolean;
   connected: boolean;
   look: LookRef;
+  keys: Set<string>;
+  isLocalBoss: boolean;
+  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
 }) {
   const group = useRef<THREE.Group>(null);
-  const target = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
+
+  // 本地预测位置（每个 ActorMesh 实例都有自己的 predicted，但只有 isLocal 的会被 CameraRig 读取）
+  const predicted = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
+  const serverAnchor = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
+  const hasInit = useRef(false);
+
+  const speed = role === "boss" ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
 
   useEffect(() => {
-    target.current.set(actor.position.x, actor.position.y, actor.position.z);
-  }, [actor.position.x, actor.position.y, actor.position.z]);
+    predicted.current.set(actor.position.x, actor.position.y, actor.position.z);
+    serverAnchor.current.copy(predicted.current);
+    hasInit.current = true;
+  }, []);
 
   useFrame((_, delta) => {
     if (!group.current) return;
-    const distanceSquared = group.current.position.distanceToSquared(target.current);
-    if (distanceSquared > 100) {
-      group.current.position.copy(target.current);
+    const dt = Math.min(delta, 0.05);
+    const snap = snapHistory.current;
+
+    if (isLocal) {
+      // ---------- 本地 Actor：输入预测 ----------
+      const yaw = look.current.yaw;
+      const forwardVec = { x: -Math.sin(yaw), z: -Math.cos(yaw) };
+      const rightVec = { x: Math.cos(yaw), z: -Math.sin(yaw) };
+      const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
+      const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
+      const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
+      // 只在"活着"时预测移动（服务端权威判断 hp > 0）
+      if (actor.hp > 0) {
+        predicted.current.x += (forwardVec.x * f + rightVec.x * s) * speed * sprint * dt;
+        predicted.current.z += (forwardVec.z * f + rightVec.z * s) * speed * sprint * dt;
+      }
+      // ---------- 服务端校正 ----------
+      // 服务端快照返回的权威位置；计算误差，soft lerp 回拉
+      const errX = actor.position.x - predicted.current.x;
+      const errZ = actor.position.z - predicted.current.z;
+      const distanceError = Math.hypot(errX, errZ);
+      if (distanceError > 0.3) {
+        // 大跳（可能传送/被击退/复活）：直接吸附
+        predicted.current.x = actor.position.x;
+        predicted.current.z = actor.position.z;
+      } else if (distanceError > 0.03) {
+        // 小误差（lag 导致的漂移）：以 ~10Hz 的速率拉回
+        const alpha = 1 - Math.exp(-8 * dt);
+        predicted.current.x += errX * alpha;
+        predicted.current.z += errZ * alpha;
+      }
+      group.current.position.copy(predicted.current);
+      group.current.rotation.y = look.current.yaw;
     } else {
-      group.current.position.lerp(target.current, 1 - Math.exp(-14 * delta));
+      // ---------- 远端 Actor：快照插值 ----------
+      if (snap.length >= 2) {
+        const a = snap[snap.length - 2]!;
+        const b = snap[snap.length - 1]!;
+        const actorA = a.actors.get(actor.playerId);
+        const actorB = b.actors.get(actor.playerId);
+        if (actorA && actorB) {
+          const now = performance.now();
+          const elapsed = now - a.receivedAt;
+          const interval = Math.max(1, b.receivedAt - a.receivedAt);
+          // INTERP_DELAY_MS 让插值落后 100ms，平滑抖动
+          let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
+          t = Math.max(0, Math.min(1, t));
+          predicted.current.set(
+            actorA.position.x + (actorB.position.x - actorA.position.x) * t,
+            actorA.position.y + (actorB.position.y - actorA.position.y) * t,
+            actorA.position.z + (actorB.position.z - actorA.position.z) * t,
+          );
+          group.current.position.copy(predicted.current);
+          // yaw 也插值（远端玩家转向更自然）
+          let yawDiff = actorB.yaw - actorA.yaw;
+          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+          group.current.rotation.y = actorA.yaw + yawDiff * t;
+        } else {
+          // 不在最新两帧里（刚入场）：直接放 actor.position
+          group.current.position.copy(actor.position);
+          group.current.rotation.y = actor.yaw;
+        }
+      } else {
+        group.current.position.copy(actor.position);
+        group.current.rotation.y = actor.yaw;
+      }
     }
-    group.current.rotation.y = isLocal ? look.current.yaw : actor.yaw;
   });
 
   const isBoss = role === "boss";
@@ -433,18 +895,25 @@ function ActorMesh({
     Math.min(2, Math.max(0, actor.bossPhase - 1))
   ];
   const color = isBoss ? bossPhaseColor : isLocal ? "#f5bf4f" : "#4f82c3";
+
+  // 武器朝向：跟随 yaw 旋转
+  const gunYaw = isLocal ? look.current.yaw : actor.yaw;
+  const gunYawDeg = (gunYaw * 180) / Math.PI;
+
   return (
     <group
       ref={group}
       position={[actor.position.x, actor.position.y, actor.position.z]}
       visible={connected}
     >
+      {/* 灼烧光环 */}
       {actor.burnUntilMs > 0 && (
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]}>
           <ringGeometry args={[isBoss ? 2.3 : 0.8, isBoss ? 2.7 : 1.05, 32]} />
           <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
         </mesh>
       )}
+      {/* 本地标识环 */}
       {isLocal && (
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]}>
           <ringGeometry args={[isBoss ? 2.2 : 0.75, isBoss ? 2.5 : 0.95, 32]} />
@@ -455,23 +924,48 @@ function ActorMesh({
         <>
           <mesh castShadow position={[0, 2.1, 0]}>
             <sphereGeometry args={[1.9, 16, 12]} />
-            <meshStandardMaterial color={color} roughness={0.72} />
+            <meshStandardMaterial color={color} roughness={0.65} />
           </mesh>
           <mesh castShadow position={[0, 3.8, -0.2]}>
             <sphereGeometry args={[1.1, 16, 12]} />
-            <meshStandardMaterial color="#e78569" />
+            <meshStandardMaterial color="#e78569" roughness={0.7} />
+          </mesh>
+          {/* 尖角 */}
+          <mesh castShadow position={[-0.6, 4.6, -0.4]} rotation={[0.3, 0, 0.4]}>
+            <coneGeometry args={[0.22, 0.8, 8]} />
+            <meshStandardMaterial color="#6e3a33" />
+          </mesh>
+          <mesh castShadow position={[0.6, 4.6, -0.4]} rotation={[0.3, 0, -0.4]}>
+            <coneGeometry args={[0.22, 0.8, 8]} />
+            <meshStandardMaterial color="#6e3a33" />
           </mesh>
         </>
       ) : (
         <>
+          {/* 身体 */}
           <mesh castShadow position={[0, 1.05, 0]}>
             <capsuleGeometry args={[0.46, 1.05, 4, 10]} />
-            <meshStandardMaterial color={color} roughness={0.68} />
+            <meshStandardMaterial color={color} roughness={0.65} />
           </mesh>
+          {/* 头 */}
           <mesh castShadow position={[0, 2.02, 0]}>
             <sphereGeometry args={[0.4, 12, 10]} />
-            <meshStandardMaterial color="#f4d2ae" />
+            <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
           </mesh>
+          {/* 武器（挂在身体前侧，跟随 yaw 旋转） */}
+          <group
+            position={[0, 1.3, 0]}
+            rotation={[0, gunYaw, 0]}
+          >
+            <mesh castShadow position={[0.28, 0, 0.45]} rotation={[-Math.PI / 2, 0, 0]}>
+              <boxGeometry args={[0.08, 0.6, 0.08]} />
+              <meshStandardMaterial color="#2a2a30" roughness={0.5} metalness={0.3} />
+            </mesh>
+            <mesh castShadow position={[0.28, -0.05, 0.6]} rotation={[-Math.PI / 2, 0, 0]}>
+              <boxGeometry args={[0.06, 0.3, 0.06]} />
+              <meshStandardMaterial color="#1a1a20" roughness={0.5} metalness={0.2} />
+            </mesh>
+          </group>
         </>
       )}
     </group>

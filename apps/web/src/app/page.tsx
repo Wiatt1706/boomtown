@@ -10,7 +10,12 @@ import type {
   RoundEndedEvent,
 } from "./game-network";
 import { GameScene } from "./game-scene";
-import type { BreathWarningState, ShotTracerState, StompWarningState } from "./game-scene";
+import type {
+  BreathWarningState,
+  HitSparkState,
+  ShotTracerState,
+  StompWarningState,
+} from "./game-scene";
 import { gameAudio } from "./audio";
 
 const STATUS_TEXT: Record<ConnectionStatus, string> = {
@@ -64,6 +69,7 @@ export default function Home() {
   const [notice, setNotice] = useState<{ text: string; receivedAt: number } | null>(null);
   const [roundSummary, setRoundSummary] = useState<RoundEndedEvent | null>(null);
   const [hitMarkerAt, setHitMarkerAt] = useState(0);
+  const [hits, setHits] = useState<HitSparkState[]>([]);
 
   useEffect(() => {
     const client = new GameNetwork(
@@ -103,6 +109,13 @@ export default function Home() {
               ? null
               : previous,
           );
+          // 清理过期命中粒子（0.5s）
+          const nowMs = performance.now();
+          setHits((previous) =>
+            previous.length > 0 && previous.every((hit) => nowMs - hit.receivedAt > 500)
+              ? previous.filter((hit) => nowMs - hit.receivedAt <= 500)
+              : previous,
+          );
           const local = event.actors.find((actor) => actor.playerId === playerIdRef.current);
           if (local) {
             if (previousHp.current > 0 && local.hp <= 0) gameAudio.down();
@@ -120,10 +133,14 @@ export default function Home() {
           ]);
           if (event.playerId === playerIdRef.current) {
             gameAudio.shot();
-            if (event.hitPlayerId) {
-              setHitMarkerAt(receivedAt);
-              gameAudio.hit();
-            }
+          }
+          if (event.hitPlayerId) {
+            setHits((previous) => [
+              ...previous,
+              { id: ++shotId.current, position: event.to, receivedAt },
+            ]);
+            setHitMarkerAt(receivedAt);
+            gameAudio.hit();
           }
         },
         onSkillStarted: (event) => {
@@ -238,9 +255,12 @@ export default function Home() {
         room={room}
         localPlayerId={playerId}
         look={look}
+        keys={network.current?.keys ?? new Set<string>()}
         shots={shots}
         stomp={stomp}
         breath={breath}
+        hits={hits}
+        serverNow={serverNow}
       />
 
       {!isBoss && <div className={`crosshair ${hitMarker ? "hit" : ""}`} aria-hidden="true" />}

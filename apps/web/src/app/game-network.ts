@@ -90,7 +90,7 @@ export class GameNetwork {
   private sessionToken = "";
   private reconnectToken: string | null = null;
   private sequence = 0;
-  private readonly keys = new Set<string>();
+  readonly keys: Set<string> = new Set<string>();
   private inputHandle: number | null = null;
   private retryHandle: number | null = null;
   private ready = false;
