@@ -2,7 +2,7 @@
 
 > 当前唯一需求基准为[《产品与技术规格说明书 V3.0》](./game-design.md)。本文保留原执行计划与里程碑历史；凡与 V3.0 冲突之处均以 V3.0 为准。  
 > 总原则：**先验证核心循环与网络手感，再堆内容；先垂直切片，再扩展资产与编辑器；网络与交互是关键路径，资产与内容并行但受风格门禁约束。**  
-> 最近同步：2026-11-30。仓库实现与 V3.0 的对应关系见[第 11 节](#11-计划设计与代码追踪)。  
+> 最近同步：2026-12-02。仓库实现与 V3.0 的对应关系见[第 11 节](#11-计划设计与代码追踪)。  
 > **当前阶段与下一步以 [`docs/status.md`](./status.md) 为唯一权威**；跨会话开工流程见 [`AGENTS.md`](../AGENTS.md)。
 
 ---
@@ -388,3 +388,16 @@ M0 期间我方可继续输出：**M0 周计划任务卡、协议事件表草案
 - **证据位置**：[`acceptance/2026-11-30-w5-balance.md`](./acceptance/2026-11-30-w5-balance.md)、[`tools/acceptance/load-multi-client.mjs`](../tools/acceptance/load-multi-client.mjs)、[`apps/game-server/src/balance-sim.ts`](../apps/game-server/src/balance-sim.ts)。
 
 以下事项仍按 V3.0 §18 保持待确认，不在本轮擅自实现：**D08 实时服务器部署平台、D10 场景资源预加载策略**。它们不阻塞 2 人移动同步或基础地图开发；涉及部署与资源加载实现时再提出具体方案确认。
+
+### 11.8 W11 视觉融合（2026-12-02）
+
+> 原则：参考 `几猫国产3A大作_V1.html` 的工程工艺，不搬它的暗色写实港口、单机任务与本地计分；主心骨仍是 V3.0 的暖色卡通怪兽小镇 9v1。
+
+| 子项 | 状态 | 代码锚点 | 边界 / 下一缺口 |
+|---|---|---|---|
+| W11-01 渲染基线与自动画质 | **已实现；单客户端真实浏览器验证** | [`settings.ts`](../apps/web/src/app/settings.ts)、[`game-scene.tsx`](../apps/web/src/app/game-scene.tsx)、[`page.tsx`](../apps/web/src/app/page.tsx) | 新增 auto 档、GPU 探测、像素预算、`RenderBudget`、`?stats=1`。Intel UHD medium 60FPS、auto=中、high 57FPS、low 60FPS；SwiftShader auto=低且 dpr 1.00→0.80；4K 模拟下 medium canvas 压到 2732×1537（约 419.9 万像素）。只降不升与显式档位保护已实现。auto 的 high→medium→low 档位降级未实测；4K 无帧率结论；双客户端脚本因遗留房间占位未作为结论。见 [`acceptance/2026-12-02-quality-auto.md`](./acceptance/2026-12-02-quality-auto.md)。 |
+| W11-02 暖色卡通后处理 | 未开始（已登记） | `game-scene.tsx` `PostFX` | 单 finish pass；high 才开 bloom/AO；不引入体积光/运动模糊/暗色调色。 |
+| W11-03 HUD 与菜单视觉 | **部分实现**：准心/ADS 已落地 | [`page.tsx`](../apps/web/src/app/page.tsx)、[`globals.css`](../apps/web/src/app/globals.css) | 准心四臂 + 中心点 + 外环，ADS 变橙/收紧，命中扩散；弹道从枪口出发；红点镜细化。罗盘刻度、分段血条、伤害弧、字幕与菜单视觉仍未做。 |
+| W11-04 程序化材质与道具批处理 | **部分实现**：道具细节 + 碰撞 | [`procedural.ts`](../apps/web/src/app/procedural.ts)、`game-scene.tsx`、[`packages/world/src/index.ts`](../packages/world/src/index.ts) | 建筑基座/门框/雨棚/招牌/屋顶细节，喷泉/长椅/木箱/路灯/树/花箱细化；`WORLD_SOLIDS` 统一服务端与客户端道具碰撞（AABB，含弹药箱/武器架）。未做 8～12 种新材质、图集与 InstancedMesh 批处理。 |
+| W11-05 守卫手感、Boss 第三人称、音频与 bench | 未开始（已登记） | `game-scene.tsx`、[`weapons.ts`](../apps/web/src/app/weapons.ts)、[`audio.ts`](../apps/web/src/app/audio.ts) | Boss 恢复 V3.0 §7.2 肩后第三人称；不引入新依赖。 |
+

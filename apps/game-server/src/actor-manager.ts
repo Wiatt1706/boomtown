@@ -15,7 +15,7 @@ import type {
   Vec3,
   WeaponId,
 } from "@boomtown/shared";
-import { TOWN_SQUARE } from "@boomtown/world";
+import { TOWN_SQUARE, WORLD_SOLIDS } from "@boomtown/world";
 import { DEFAULT_COMBAT, P0_WEAPON_IDS } from "./content.js";
 import type { BossPhaseConfig, CombatConfig } from "./content.js";
 
@@ -164,19 +164,9 @@ export interface CombatOutcome {
   skillHits: number;
 }
 
-const SOLID_BOXES: SolidBox[] = TOWN_SQUARE.world.buildings.map((building) => {
-  const xs = building.footprint.points.map(([x]) => x);
-  const zs = building.footprint.points.map(([, z]) => z);
-  return {
-    minX: Math.min(...xs),
-    maxX: Math.max(...xs),
-    minZ: Math.min(...zs),
-    maxZ: Math.max(...zs),
-    height: building.levels * building.floorHeight + 0.5,
-  };
-});
+const SOLID_BOXES: SolidBox[] = WORLD_SOLIDS;
 
-/** 二维射线与建筑体的最近命中距离；高于屋顶的射击不被遮挡。 */
+/** 二维射线与建筑/道具的最近命中距离；高于实体顶部的射击不被遮挡。 */
 export function rayWallDistance(
   origin: Vec3,
   direction: Vec3,

@@ -5,6 +5,7 @@
   --ink-soft: #12171a;
   --bone: #e8e4da;
   --signal: #ffb347;
+  --signal-hot: #ffd27a;
   --alarm: #ff5a40;
   --steel: #8d9aa3;
   --mint: #8fd7b0;
@@ -60,6 +61,30 @@ input {
   inset: 0;
 }
 
+/* WebGL 不可用时的兜底提示，避免整块区域无声空白 */
+.scene-fallback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  gap: 10px;
+  padding: 40px;
+  background: radial-gradient(circle at 50% 38%, #22343a, #12181b);
+  text-align: center;
+}
+
+.scene-fallback strong {
+  color: #ffd89a;
+  font-size: 18px;
+  letter-spacing: 0.06em;
+}
+
+.scene-fallback span {
+  color: #9fb1b3;
+  font-size: 12px;
+  line-height: 1.7;
+}
+
 /* 低血量 vignette 红屏 —— opacity 由 rAF 驱动，这里负责「心跳脉冲」质感 */
 .vignette-overlay {
   position: absolute;
@@ -98,6 +123,7 @@ input {
 }
 
 .top-hud {
+  z-index: 6;
   top: 24px;
   left: 28px;
   right: 28px;
@@ -268,52 +294,126 @@ h1 {
   z-index: 3;
   top: 50%;
   left: 50%;
-  /* 由 Canvas 内 rAF 写入 --xhair-spread / --xhair-size，随移动与 ADS 平滑扩散 */
+  width: 0;
+  height: 0;
+  /* 由 Canvas 内 rAF 写入 --xhair-spread，随移动与 ADS 平滑扩散 */
   --xhair-spread: 0px;
-  --xhair-size: 6px;
-  width: var(--xhair-size);
-  height: var(--xhair-size);
-  margin: calc(var(--xhair-size) / -2) 0 0 calc(var(--xhair-size) / -2);
-  border-radius: 50%;
-  background: rgb(255 255 255 / 80%);
-  box-shadow: 0 0 0 1px rgb(23 37 42 / 35%);
+  --xhair-gap: 4px;
+  --xhair-color: rgb(255 248 230 / 94%);
   pointer-events: none;
-  transition: width 90ms linear, height 90ms linear, margin 90ms linear, opacity 90ms linear;
+  filter: drop-shadow(0 1px 1px rgb(12 16 18 / 55%));
 }
 
-/* 四条扩散刻线：准心扩散时向外推开，静止/ADS 时收回 */
-.crosshair::before,
-.crosshair::after {
+.crosshair .ch-dot {
+  position: absolute;
+  left: -2px;
+  top: -2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--xhair-color);
+  box-shadow:
+    0 0 0 1px rgb(12 16 18 / 45%),
+    0 0 6px rgb(255 231 180 / 45%);
+}
+
+/* 四臂准心：静止时收拢，移动/跳跃时向外推开 */
+.crosshair .ch-arm {
+  position: absolute;
+  background: var(--xhair-color);
+  box-shadow: 0 0 0 1px rgb(12 16 18 / 38%);
+  transition:
+    transform 90ms linear,
+    background 120ms linear;
+}
+.crosshair .ch-up {
+  left: -1px;
+  top: calc(-8px - var(--xhair-gap));
+  width: 2px;
+  height: 8px;
+  transform: translateY(calc(-1 * var(--xhair-spread)));
+}
+.crosshair .ch-down {
+  left: -1px;
+  top: var(--xhair-gap);
+  width: 2px;
+  height: 8px;
+  transform: translateY(var(--xhair-spread));
+}
+.crosshair .ch-left {
+  left: calc(-8px - var(--xhair-gap));
+  top: -1px;
+  width: 8px;
+  height: 2px;
+  transform: translateX(calc(-1 * var(--xhair-spread)));
+}
+.crosshair .ch-right {
+  left: var(--xhair-gap);
+  top: -1px;
+  width: 8px;
+  height: 2px;
+  transform: translateX(var(--xhair-spread));
+}
+
+/* 外层细环：让准心在复杂背景上仍有轮廓 */
+.crosshair::before {
   content: "";
   position: absolute;
-  background: rgb(255 255 255 / 78%);
-  box-shadow: 0 0 2px rgb(23 37 42 / 45%);
-  transition: transform 90ms linear;
-}
-.crosshair::before {
-  left: 50%;
-  top: calc(var(--xhair-spread) * -1 - 8px);
-  width: 2px;
-  height: 7px;
-  margin-left: -1px;
-}
-.crosshair::after {
-  left: calc(var(--xhair-spread) * -1 - 8px);
-  top: 50%;
-  width: 7px;
-  height: 2px;
-  margin-top: -1px;
+  left: -13px;
+  top: -13px;
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgb(255 248 230 / 14%);
+  border-radius: 50%;
+  box-shadow: inset 0 0 6px rgb(0 0 0 / 18%);
 }
 
-.crosshair.hit {
-  width: 24px;
-  height: 24px;
-  margin: -12px 0 0 -12px;
-  border: 2px solid #ff8a5c;
+.crosshair.ads {
+  --xhair-gap: 2px;
+}
+.crosshair.ads .ch-arm {
+  background: var(--signal-hot);
+}
+.crosshair.ads .ch-dot {
+  background: #fff7e2;
+  box-shadow:
+    0 0 0 1px rgb(12 16 18 / 55%),
+    0 0 8px rgb(255 179 71 / 80%);
+}
+.crosshair.ads::before {
+  left: -11px;
+  top: -11px;
+  width: 22px;
+  height: 22px;
+  border-color: rgb(255 179 71 / 28%);
+}
+
+/* 命中：准心变红 + 外环扩散 */
+.crosshair.hit .ch-arm,
+.crosshair.hit .ch-dot {
+  background: var(--alarm);
+}
+.crosshair.hit::after {
+  content: "";
+  position: absolute;
+  left: -18px;
+  top: -18px;
+  width: 36px;
+  height: 36px;
+  border: 2px solid var(--signal-hot);
   border-radius: 50%;
-  background: transparent;
-  box-shadow: 0 0 14px rgb(255 138 92 / 80%);
-  --xhair-spread: 0px;
+  animation: xhair-hit 240ms ease-out both;
+}
+
+@keyframes xhair-hit {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.55);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.2);
+  }
 }
 
 .round-summary {
@@ -599,6 +699,19 @@ kbd {
   font-weight: 800;
 }
 
+/* 连接失败时的环境诊断信息：UA / secureContext / RTC 可用性 */
+.env-diagnostics {
+  margin: 10px 0 0 !important;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgb(255 255 255 / 5%);
+  color: #7f9296 !important;
+  font-size: 10px !important;
+  line-height: 1.5;
+  word-break: break-all;
+  text-align: left;
+}
+
 @media (max-width: 720px) {
   .top-hud {
     top: 16px;
@@ -673,4 +786,1219 @@ kbd {
 .players-hud output {
   font-variant-numeric: tabular-nums;
   text-shadow: 0 0 10px rgb(255 179 71 / 26%);
+}
+
+/* =========================================================================
+   顶部操作区（设置按钮 + 连接状态）
+   ========================================================================= */
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.hud-button {
+  padding: 9px 14px;
+  border: 1px solid rgb(255 255 255 / 18%);
+  border-radius: 999px;
+  background: rgb(23 37 42 / 82%);
+  box-shadow: 0 8px 30px rgb(23 37 42 / 18%);
+  color: #e8f0ed;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(12px);
+  transition: background 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
+
+.hud-button:hover {
+  background: rgb(255 179 71 / 22%);
+  transform: translateY(-1px);
+}
+
+.hud-button:active {
+  transform: translateY(0);
+}
+
+/* =========================================================================
+   罗盘：刻度条 + BOSS / 交互目标方位标记
+   ========================================================================= */
+.compass {
+  position: absolute;
+  z-index: 2;
+  top: 88px;
+  left: 50%;
+  width: 260px;
+  height: 34px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: linear-gradient(100deg, rgb(11 13 15 / 62%), rgb(18 23 26 / 48%));
+  box-shadow:
+    inset 0 0 0 1px rgb(232 228 218 / 8%),
+    0 6px 20px rgb(11 13 15 / 22%);
+  backdrop-filter: blur(10px) saturate(120%);
+  mask-image: linear-gradient(90deg, transparent, #000 16%, #000 84%, transparent);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.compass-strip {
+  position: absolute;
+  top: 0;
+  left: 130px;
+  width: 1440px;
+  height: 100%;
+  will-change: transform;
+}
+
+.compass-tick {
+  position: absolute;
+  top: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  width: 26px;
+  height: 34px;
+  margin-left: -13px;
+  padding-top: 7px;
+  color: transparent;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.compass-tick::before {
+  content: "";
+  width: 1px;
+  height: 6px;
+  background: rgb(232 228 218 / 30%);
+}
+
+.compass-tick.major {
+  color: #ffd89a;
+}
+
+.compass-tick.major::before {
+  width: 2px;
+  height: 9px;
+  background: #ffb347;
+}
+
+.compass-mark {
+  position: absolute;
+  top: 23px;
+  width: 9px;
+  height: 9px;
+  margin-left: -4.5px;
+  opacity: 0;
+  transition: opacity 120ms linear;
+}
+
+.compass-mark.boss {
+  border-radius: 2px;
+  background: #ff5a40;
+  box-shadow: 0 0 10px rgb(255 90 64 / 70%);
+  transform: rotate(45deg);
+}
+
+.compass-mark.interact {
+  border-radius: 50%;
+  background: #ffd27a;
+  box-shadow: 0 0 8px rgb(255 210 122 / 70%);
+}
+
+.compass-center {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 2px;
+  height: 100%;
+  margin-left: -1px;
+  background: linear-gradient(180deg, #ffb347, transparent);
+  opacity: 0.7;
+}
+
+/* =========================================================================
+   受击方向弧：红色圆弧指向伤害来源
+   ========================================================================= */
+.damage-arc {
+  position: absolute;
+  z-index: 3;
+  top: 50%;
+  left: 50%;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  will-change: transform, opacity;
+}
+
+.damage-arc span {
+  position: absolute;
+  top: -150px;
+  left: -70px;
+  width: 140px;
+  height: 60px;
+  border-top: 3px solid #ff5a40;
+  border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  filter: drop-shadow(0 0 10px rgb(255 90 64 / 70%));
+}
+
+/* =========================================================================
+   回合 / 阶段横幅
+   ========================================================================= */
+.event-banner {
+  position: absolute;
+  z-index: 3;
+  top: 22%;
+  left: 50%;
+  display: grid;
+  gap: 3px;
+  justify-items: center;
+  padding: 14px 36px;
+  border-radius: 12px;
+  background: linear-gradient(100deg, rgb(11 13 15 / 78%), rgb(18 23 26 / 62%));
+  box-shadow:
+    inset 0 0 0 1px rgb(255 179 71 / 28%),
+    0 16px 48px rgb(11 13 15 / 40%);
+  backdrop-filter: blur(12px);
+  animation: banner-in 260ms var(--ease-snap);
+  pointer-events: none;
+}
+
+.event-banner strong {
+  color: #ffe0b0;
+  font-size: 22px;
+  letter-spacing: 0.08em;
+}
+
+.event-banner span {
+  color: #9fb1b3;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+}
+
+@keyframes banner-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+/* =========================================================================
+   击杀提示 feed
+   ========================================================================= */
+.kill-feed {
+  position: absolute;
+  z-index: 2;
+  top: 92px;
+  right: 292px;
+  display: grid;
+  gap: 6px;
+  justify-items: end;
+  max-width: 300px;
+  pointer-events: none;
+}
+
+.kill-feed-row {
+  padding: 6px 12px;
+  border-radius: 8px;
+  background: rgb(11 13 15 / 72%);
+  box-shadow: inset 0 0 0 1px rgb(232 228 218 / 8%);
+  color: #c8d5d3;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  animation: feed-in 180ms var(--ease-out);
+}
+
+.kill-feed-row.kill {
+  color: #8fd7b0;
+}
+
+.kill-feed-row.down {
+  color: #ff9a7a;
+}
+
+.kill-feed-row.info {
+  color: #9fb1b3;
+}
+
+@keyframes feed-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* =========================================================================
+   弹药条：剩余子弹 pips
+   ========================================================================= */
+.ammo-bar {
+  display: flex;
+  gap: 2px;
+  height: 8px;
+  margin-top: 2px;
+}
+
+.ammo-bar span {
+  flex: 1;
+  border-radius: 1px;
+  background: rgb(232 228 218 / 14%);
+  transition: background 80ms linear, box-shadow 80ms linear;
+}
+
+.ammo-bar span.on {
+  background: linear-gradient(180deg, #ffe2a3, #ffb347);
+  box-shadow: 0 0 6px rgb(255 179 71 / 45%);
+}
+
+.ammo-bar.low span.on {
+  background: linear-gradient(180deg, #ffb59a, #ff5a40);
+  box-shadow: 0 0 8px rgb(255 90 64 / 55%);
+}
+
+/* =========================================================================
+   命中标记：普通命中橙色圆环，高伤害「暴击」更亮更大
+   ========================================================================= */
+.crosshair.hit.crit::after {
+  border-color: #ffd27a;
+  box-shadow: 0 0 18px rgb(255 210 122 / 80%);
+}
+
+/* =========================================================================
+   设置面板
+   ========================================================================= */
+.settings-panel {
+  position: absolute;
+  z-index: 20;
+  top: 76px;
+  right: 28px;
+  display: grid;
+  gap: 12px;
+  width: min(340px, calc(100vw - 40px));
+  padding: 18px;
+  border-radius: 16px;
+  background: linear-gradient(160deg, rgb(11 13 15 / 96%), rgb(18 23 26 / 92%));
+  box-shadow:
+    inset 0 0 0 1px rgb(232 228 218 / 10%),
+    0 24px 70px rgb(11 13 15 / 55%);
+  backdrop-filter: blur(16px) saturate(130%);
+  pointer-events: auto;
+}
+
+.settings-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.settings-panel h2 {
+  margin: 0;
+  font-size: 15px;
+  letter-spacing: 0.06em;
+}
+
+.settings-panel label {
+  display: grid;
+  grid-template-columns: 84px 1fr 48px;
+  align-items: center;
+  gap: 10px;
+  color: #aebec0;
+  font-size: 11px;
+}
+
+.settings-panel label.checkbox {
+  grid-template-columns: auto 1fr;
+  justify-items: start;
+}
+
+.settings-panel output {
+  color: #ffe0b0;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.settings-panel input[type="range"] {
+  width: 100%;
+  accent-color: #ffb347;
+}
+
+.settings-panel input[type="checkbox"] {
+  accent-color: #ffb347;
+}
+
+.settings-panel select {
+  padding: 6px 8px;
+  border: 1px solid rgb(232 228 218 / 14%);
+  border-radius: 8px;
+  background: rgb(255 255 255 / 6%);
+  color: #e8f0ed;
+  font-size: 11px;
+}
+
+.settings-hint {
+  margin: -4px 0 0;
+  overflow: hidden;
+  color: #8fa6a2;
+  font-size: 10px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-fullscreen {
+  padding: 9px 14px;
+  border: 1px solid rgb(255 179 71 / 35%);
+  border-radius: 9px;
+  background: rgb(255 179 71 / 14%);
+  color: #ffe0b0;
+  font-size: 11px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+/* =========================================================================
+   触屏控件：左下摇杆 + 右侧视角层 + 右下按钮
+   ========================================================================= */
+.touch-controls {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.touch-look {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 56%;
+  height: 100%;
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-stick {
+  position: absolute;
+  bottom: 96px;
+  left: 26px;
+  width: 112px;
+  height: 112px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgb(11 13 15 / 42%), rgb(11 13 15 / 68%));
+  box-shadow:
+    inset 0 0 0 1px rgb(232 228 218 / 16%),
+    0 10px 30px rgb(11 13 15 / 30%);
+  pointer-events: auto;
+  touch-action: none;
+}
+
+.touch-knob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 48px;
+  height: 48px;
+  margin: -24px 0 0 -24px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 30% 30%, #ffe2a3, #ffb347);
+  box-shadow: 0 4px 14px rgb(11 13 15 / 45%);
+  will-change: transform;
+}
+
+.touch-buttons {
+  position: absolute;
+  right: 24px;
+  bottom: 100px;
+  display: grid;
+  grid-template-columns: 62px 78px;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.touch-btn {
+  width: 62px;
+  height: 62px;
+  border: 1px solid rgb(232 228 218 / 18%);
+  border-radius: 50%;
+  background: rgb(11 13 15 / 62%);
+  color: #e8e4da;
+  font-size: 11px;
+  font-weight: 800;
+  backdrop-filter: blur(8px);
+  touch-action: none;
+}
+
+.touch-btn.active {
+  border-color: rgb(255 179 71 / 55%);
+  background: rgb(255 179 71 / 32%);
+  color: #ffe0b0;
+}
+
+.touch-btn.fire {
+  grid-row: span 2;
+  grid-column: 2;
+  align-self: end;
+  width: 78px;
+  height: 78px;
+  border-color: rgb(255 90 64 / 45%);
+  background: rgb(255 90 64 / 26%);
+  color: #ffc9b8;
+}
+
+@media (max-width: 720px) {
+  .compass {
+    top: 206px;
+    width: 220px;
+  }
+  .kill-feed {
+    top: 248px;
+    right: 16px;
+  }
+
+  .local-hud {
+    bottom: 232px;
+  }
+
+  .controls-hud {
+    display: none;
+  }
+
+  .event-banner {
+    top: 26%;
+  }
+}
+
+/* =========================================================================
+   加载界面：真实阶段进度 + 网格扫描过场
+   ========================================================================= */
+.loading-screen {
+  position: absolute;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 42%, #1b2c31, #0b0f11 70%);
+  transition: opacity 700ms var(--ease-out), visibility 700ms;
+}
+
+.loading-screen.done {
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.loading-grid {
+  position: absolute;
+  inset: -20%;
+  background-image:
+    linear-gradient(rgb(143 215 176 / 7%) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(143 215 176 / 7%) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(ellipse at center, #000 18%, transparent 68%);
+  opacity: 0.7;
+  transform: perspective(600px) rotateX(58deg) translateY(18%);
+  transform-origin: 50% 100%;
+  animation: loading-drift 6s linear infinite;
+}
+
+@keyframes loading-drift {
+  from {
+    background-position: 0 0, 0 0;
+  }
+  to {
+    background-position: 0 48px, 48px 0;
+  }
+}
+
+.loading-panel {
+  position: relative;
+  display: grid;
+  gap: 14px;
+  justify-items: center;
+  width: min(440px, calc(100vw - 48px));
+  padding: 34px 36px;
+  border-radius: 18px;
+  background: linear-gradient(150deg, rgb(11 13 15 / 92%), rgb(18 23 26 / 82%));
+  box-shadow:
+    inset 0 0 0 1px rgb(232 228 218 / 9%),
+    0 30px 90px rgb(0 0 0 / 55%);
+  backdrop-filter: blur(14px);
+  text-align: center;
+}
+
+.loading-eyebrow {
+  color: #8fd7b0;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.28em;
+}
+
+.loading-panel h2 {
+  margin: 0;
+  color: #f6f1e4;
+  font-size: clamp(24px, 5vw, 34px);
+  letter-spacing: -0.02em;
+}
+
+.loading-bar {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(232 228 218 / 12%);
+}
+
+.loading-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #8fd7b0, #ffb347);
+  box-shadow: 0 0 16px rgb(255 179 71 / 45%);
+  transition: width 500ms var(--ease-out);
+}
+
+.loading-meta {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  color: #9fb1b3;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.loading-meta b {
+  color: #ffe0b0;
+  font-variant-numeric: tabular-nums;
+}
+
+.loading-tip {
+  margin: 0;
+  min-height: 16px;
+  color: #7f9296;
+  font-size: 11px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .loading-grid {
+    animation: none;
+  }
+}
+
+/* =========================================================================
+   HUD v2 — 参考 3A 演示的极简战斗 HUD：
+   顶部品牌/状态、左侧目标与小隊、中央 Boss 血条、底部生命与弹药。
+   ========================================================================= */
+
+.hud-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.hud-topbar {
+  position: absolute;
+  z-index: 6;
+  top: 18px;
+  right: 22px;
+  left: 22px;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+.hud-brand {
+  display: grid;
+  gap: 2px;
+  text-shadow: 0 2px 14px rgb(0 0 0 / 45%);
+}
+
+.hud-brand-name {
+  color: #f4efe3;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.3em;
+}
+
+.hud-brand-sub {
+  color: rgb(232 228 218 / 52%);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+}
+
+.hud-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  pointer-events: auto;
+}
+
+.hud-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid rgb(232 228 218 / 14%);
+  border-radius: 8px;
+  background: rgb(11 13 15 / 55%);
+  color: #e8e4da;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  backdrop-filter: blur(10px);
+}
+
+.hud-chip b {
+  color: rgb(232 228 218 / 55%);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #e4b45a;
+}
+
+.hud-chip.connected .hud-dot,
+.hud-dot.connected {
+  background: #75d6a0;
+  box-shadow: 0 0 8px rgb(117 214 160 / 80%);
+}
+
+.hud-chip.error .hud-dot,
+.hud-dot.disconnected {
+  background: #e4776e;
+}
+
+.hud-icon-button {
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid rgb(232 228 218 / 14%);
+  border-radius: 8px;
+  background: rgb(11 13 15 / 55%);
+  color: #e8e4da;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  cursor: pointer;
+  backdrop-filter: blur(10px);
+  transition: border-color 180ms var(--ease-out), background 180ms var(--ease-out);
+}
+
+.hud-icon-button:hover {
+  border-color: rgb(255 179 71 / 70%);
+  background: rgb(255 179 71 / 12%);
+}
+
+/* ---- 左侧行动目标 ---- */
+.hud-objective {
+  position: absolute;
+  z-index: 2;
+  top: 86px;
+  left: 22px;
+  width: min(300px, 34vw);
+  padding-left: 12px;
+  border-left: 2px solid var(--signal);
+  pointer-events: none;
+  text-shadow: 0 1px 10px rgb(0 0 0 / 55%);
+}
+
+.hud-objective-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: rgb(232 228 218 / 55%);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+}
+
+.hud-phase {
+  color: var(--signal);
+  font-weight: 900;
+}
+
+.hud-round b {
+  color: #f4efe3;
+  font-size: 12px;
+}
+
+.hud-timer {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgb(255 179 71 / 14%);
+  color: var(--signal);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.hud-objective-line {
+  margin: 7px 0 0;
+  color: rgb(232 228 218 / 88%);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.5;
+  letter-spacing: 0.04em;
+}
+
+/* ---- 左侧小队 ---- */
+.hud-squad {
+  position: absolute;
+  z-index: 2;
+  top: 196px;
+  left: 22px;
+  display: grid;
+  gap: 2px;
+  width: 184px;
+  pointer-events: none;
+}
+
+.hud-squad-head {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgb(232 228 218 / 12%);
+  color: rgb(232 228 218 / 40%);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.22em;
+}
+
+.hud-squad-row {
+  display: grid;
+  grid-template-columns: 6px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  height: 25px;
+  color: rgb(232 228 218 / 78%);
+  font-size: 11px;
+  text-shadow: 0 1px 8px rgb(0 0 0 / 55%);
+}
+
+.hud-squad-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hud-squad-row em {
+  color: rgb(232 228 218 / 38%);
+  font-size: 9px;
+  font-style: normal;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+}
+
+.hud-squad-row em.is-boss {
+  color: var(--alarm);
+}
+
+.hud-squad-row.is-local .hud-squad-name {
+  color: var(--signal);
+  font-weight: 800;
+}
+
+.hud-squad-row.is-down {
+  opacity: 0.4;
+}
+
+/* ---- 中央 Boss 血条 ---- */
+.hud-boss {
+  position: absolute;
+  z-index: 2;
+  top: 132px;
+  left: 50%;
+  display: grid;
+  gap: 6px;
+  width: min(500px, 48vw);
+  transform: translateX(-50%);
+  pointer-events: none;
+  text-shadow: 0 1px 10px rgb(0 0 0 / 65%);
+}
+
+.hud-boss-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  color: #f2d8ca;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+}
+
+.hud-boss-name em {
+  margin-left: 8px;
+  color: var(--signal);
+  font-size: 10px;
+  font-style: normal;
+}
+
+.hud-boss-value {
+  color: #ffe0d2;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-boss-bar {
+  overflow: hidden;
+  height: 5px;
+  border-radius: 3px;
+  background: rgb(232 228 218 / 14%);
+}
+
+.hud-boss-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #f0a06f, #d9574c);
+  box-shadow: 0 0 12px rgb(255 90 64 / 40%);
+  transition: width 150ms linear;
+}
+
+/* ---- 左下生命 ---- */
+.hud-vitals {
+  position: absolute;
+  z-index: 2;
+  bottom: 22px;
+  left: 22px;
+  display: grid;
+  gap: 7px;
+  width: min(300px, 32vw);
+  pointer-events: none;
+  text-shadow: 0 1px 12px rgb(0 0 0 / 55%);
+}
+
+.hud-vitals-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.hud-vitals-label {
+  color: rgb(232 228 218 / 55%);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.26em;
+  text-transform: uppercase;
+}
+
+.hud-vitals-value {
+  color: #f4efe3;
+  font-size: 38px;
+  font-weight: 900;
+  line-height: 0.9;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-vitals-value small {
+  color: rgb(232 228 218 / 42%);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.hud-vitals-bar {
+  overflow: hidden;
+  height: 4px;
+  border-radius: 2px;
+  background: rgb(232 228 218 / 15%);
+}
+
+.hud-vitals-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #8fd7b0, #f5bf4f);
+  transition: width 120ms linear;
+}
+
+.hud-vitals-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hud-tag {
+  padding: 3px 6px;
+  border-radius: 3px;
+  background: rgb(232 228 218 / 8%);
+  color: rgb(232 228 218 / 62%);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.hud-tag.alarm {
+  background: rgb(255 90 64 / 16%);
+  color: #ff8f7a;
+  animation: burn-pulse 0.9s ease-in-out infinite;
+}
+
+/* ---- 右下武器 / Boss 技能 ---- */
+.hud-weapon {
+  position: absolute;
+  z-index: 2;
+  right: 22px;
+  bottom: 22px;
+  display: grid;
+  justify-items: end;
+  gap: 5px;
+  min-width: 196px;
+  pointer-events: none;
+  text-align: right;
+  text-shadow: 0 1px 12px rgb(0 0 0 / 55%);
+}
+
+.hud-weapon-name {
+  color: rgb(232 228 218 / 48%);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+}
+
+.hud-ammo-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.hud-ammo-line strong {
+  color: #f4efe3;
+  font-size: 44px;
+  font-weight: 900;
+  line-height: 0.9;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-ammo-reserve {
+  color: rgb(232 228 218 / 48%);
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-mag {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  width: 100%;
+}
+
+.hud-mag span {
+  width: 4px;
+  height: 10px;
+  border-radius: 1px;
+  background: rgb(232 228 218 / 16%);
+}
+
+.hud-mag span.on {
+  background: var(--signal);
+  box-shadow: 0 0 6px rgb(255 179 71 / 50%);
+}
+
+.hud-reload-hint {
+  color: rgb(232 228 218 / 38%);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.hud-skills {
+  gap: 7px;
+}
+
+.hud-skill {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: rgb(232 228 218 / 78%);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.hud-skill kbd {
+  background: rgb(255 255 255 / 14%);
+  border-color: rgb(255 255 255 / 18%);
+  color: #f4efe3;
+}
+
+.hud-skill span {
+  letter-spacing: 0.14em;
+}
+
+.hud-skill b {
+  margin-left: auto;
+  color: var(--signal);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- 交互提示 ---- */
+.hud-prompt {
+  position: absolute;
+  z-index: 3;
+  bottom: 27%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.hud-prompt span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 6px;
+  background: rgb(11 13 15 / 72%);
+  color: #f4efe3;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  backdrop-filter: blur(8px);
+}
+
+/* ---- BOSS 准心：小圆环，不再消失 ---- */
+.crosshair.boss {
+  width: 16px;
+  height: 16px;
+  margin: -8px 0 0 -8px;
+  border: 1.5px solid rgb(255 179 71 / 85%);
+  border-radius: 50%;
+  background: transparent;
+  box-shadow: 0 0 10px rgb(255 179 71 / 35%);
+  filter: none;
+}
+
+.crosshair.boss .ch-dot,
+.crosshair.boss .ch-arm,
+.crosshair.boss::before {
+  display: none;
+}
+
+/* ---- 击杀提示移到右侧上方，避开小隊与 Boss 条 ---- */
+.kill-feed {
+  top: 86px;
+  right: 22px;
+  left: auto;
+  max-width: 260px;
+}
+
+@media (max-width: 980px) {
+  .hud-squad {
+    display: none;
+  }
+
+  .hud-objective {
+    width: min(260px, 46vw);
+  }
+
+  .hud-boss {
+    top: 118px;
+    width: min(400px, 60vw);
+  }
+}
+
+@media (max-width: 680px) {
+  .hud-brand-sub,
+  .hud-objective-line {
+    display: none;
+  }
+
+  .hud-vitals {
+    width: 180px;
+  }
+
+  .hud-vitals-value {
+    font-size: 30px;
+  }
+
+  .hud-weapon {
+    min-width: 150px;
+  }
+
+  .hud-ammo-line strong {
+    font-size: 34px;
+  }
+}
+
+/* 回合横幅下移，避开中央 Boss 血条 */
+.event-banner {
+  top: 29%;
+}
+
+/* 小队列表背后的柔和暗化，保证名字在亮场景里也能读清 */
+.hud-squad {
+  padding: 9px 10px 8px;
+  border-radius: 8px;
+  background: linear-gradient(90deg, rgb(11 13 15 / 62%), rgb(11 13 15 / 18%) 78%, transparent);
+  box-shadow: inset 0 0 0 1px rgb(232 228 218 / 5%);
+  backdrop-filter: blur(4px);
+}
+
+.hud-squad-row {
+  text-shadow: 0 1px 3px rgb(0 0 0 / 85%), 0 0 10px rgb(0 0 0 / 45%);
+}
+
+.hud-squad-row .hud-squad-name {
+  color: rgb(240 236 226 / 92%);
+}
+
+.hud-squad-row.is-local .hud-squad-name {
+  color: #ffc977;
+}
+
+.hud-squad-row em {
+  color: rgb(232 228 218 / 62%);
+}
+
+.hud-enemies {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  background: rgb(255 90 64 / 12%);
+  color: rgb(255 170 150 / 92%);
+}
+
+.hud-enemies i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--alarm);
+  box-shadow: 0 0 8px rgb(255 90 64 / 80%);
+}
+
+.kill-feed {
+  top: 200px;
+  right: 22px;
 }

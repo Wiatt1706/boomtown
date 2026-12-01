@@ -92,7 +92,12 @@ test("Shift 仅提高守卫速度，输入超时后立即停止", () => {
 test("地图边界与建筑碰撞由服务端阻止", () => {
   const { room, actors, playerId } = setup();
   let sequence = 0;
-  for (let frame = 0; frame < 500; frame += 1) {
+  // 先向西走到 x=-14 的空旷车道，绕开中央喷泉，再向南直到地图边界
+  for (let frame = 0; frame < 70; frame += 1) {
+    actors.applyInput(playerId, input(++sequence, { x: -1, z: 0 }), frame * 34);
+    actors.tick(room.getSnapshot(), frame * 34);
+  }
+  for (let frame = 70; frame < 570; frame += 1) {
     actors.applyInput(playerId, input(++sequence, { x: 0, z: -1 }), frame * 34);
     actors.tick(room.getSnapshot(), frame * 34);
   }
@@ -121,6 +126,17 @@ test("地图边界与建筑碰撞由服务端阻止", () => {
   assert.ok(atWall.x >= -20 + MOVEMENT.GUARD_RADIUS_M - 0.2);
   assert.ok(atWall.x < -19);
   assert.ok(atWall.z < 6.55);
+});
+
+test("道具碰撞由服务端阻止：中央喷泉不可穿过", () => {
+  const { room, actors, playerId } = setup();
+  let sequence = 0;
+  for (let frame = 0; frame < 200; frame += 1) {
+    actors.applyInput(playerId, input(++sequence, { x: 0, z: -1 }), frame * 34);
+    actors.tick(room.getSnapshot(), frame * 34);
+  }
+  const blocked = actorOf(actors);
+  assert.ok(blocked.position.z > 2.4 && blocked.position.z < 3.2, `z=${blocked.position.z}`);
 });
 
 test("断线冻结并保留位置，重连后从序列 1 继续输入", () => {

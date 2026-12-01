@@ -133,6 +133,71 @@ export interface LevelPackage {
 /** 客户端渲染与服务端碰撞共用的权威小镇数据。 */
 export const TOWN_SQUARE = townSquareJson as unknown as LevelPackage;
 
+export interface WorldSolidBox {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  height: number;
+}
+
+/** 道具碰撞体（半宽/半深/高度，米）；只覆盖会明显挡路的道具。 */
+const PROP_SOLIDS: Record<string, { halfX: number; halfZ: number; height: number }> = {
+  fountain: { halfX: 2.3, halfZ: 2.3, height: 1.2 },
+  bench: { halfX: 1.2, halfZ: 0.4, height: 1.0 },
+  crate: { halfX: 0.46, halfZ: 0.46, height: 0.95 },
+  lamp: { halfX: 0.2, halfZ: 0.2, height: 3.9 },
+  tree: { halfX: 0.38, halfZ: 0.38, height: 3.2 },
+  flowerbox: { halfX: 0.82, halfZ: 0.32, height: 0.75 },
+};
+
+/**
+ * 服务端移动碰撞、客户端预测与射线遮挡共用同一份世界实体，
+ * 避免「看到的墙 = 打不到的墙」再次漂移。
+ */
+export const WORLD_SOLIDS: WorldSolidBox[] = [
+  ...TOWN_SQUARE.world.buildings.map((building) => {
+    const xs = building.footprint.points.map(([x]) => x);
+    const zs = building.footprint.points.map(([, z]) => z);
+    return {
+      minX: Math.min(...xs),
+      maxX: Math.max(...xs),
+      minZ: Math.min(...zs),
+      maxZ: Math.max(...zs),
+      height: building.levels * building.floorHeight + 0.5,
+    };
+  }),
+  ...TOWN_SQUARE.world.props.flatMap((prop) => {
+    const def = PROP_SOLIDS[prop.kind];
+    if (!def) return [];
+    const scale = prop.scale ?? 1;
+    return [
+      {
+        minX: prop.position.x - def.halfX * scale,
+        maxX: prop.position.x + def.halfX * scale,
+        minZ: prop.position.z - def.halfZ * scale,
+        maxZ: prop.position.z + def.halfZ * scale,
+        height: prop.position.y + def.height * scale,
+      },
+    ];
+  }),
+  // 交互物也应有体积，避免身体穿过弹药箱/武器架
+  ...TOWN_SQUARE.gameLayer.ammoCrates.map((crate) => ({
+    minX: crate.position.x - 0.45,
+    maxX: crate.position.x + 0.45,
+    minZ: crate.position.z - 0.45,
+    maxZ: crate.position.z + 0.45,
+    height: crate.position.y + 0.9,
+  })),
+  ...TOWN_SQUARE.gameLayer.weaponRacks.map((rack) => ({
+    minX: rack.position.x - 0.35,
+    maxX: rack.position.x + 0.35,
+    minZ: rack.position.z - 0.22,
+    maxZ: rack.position.z + 0.22,
+    height: rack.position.y + 1.45,
+  })),
+];
+
 /* ------------------------------------------------------------------ */
 /* zod 校验：编辑器保存前跑                                            */
 /* ------------------------------------------------------------------ */
