@@ -1165,14 +1165,75 @@ function ActorSlot(props: {
         <ringGeometry args={[0.75, 0.95, 32]} />
         <meshBasicMaterial color="#fff4a8" transparent opacity={0.9} />
       </mesh>
-      {/* 角色 mesh — 颜色写在 useFrame 里由 isBoss/isLocal 控制 */}
+      {/* ══ 角色：低多边形战术士兵 ══
+          躯干用 capsule 打底，外挂胸甲/肩垫/腰带/护目镜/腿靴，
+          在不增加贴图与骨骼成本的前提下，把「胶囊 + 球」升级成有装备轮廓的兵。 */}
+      {/* 双腿 */}
+      <mesh castShadow position={[-0.19, 0.42, 0]}>
+        <capsuleGeometry args={[0.16, 0.5, 3, 8]} />
+        <meshStandardMaterial color="#2c3a35" roughness={0.85} />
+      </mesh>
+      <mesh castShadow position={[0.19, 0.42, 0]}>
+        <capsuleGeometry args={[0.16, 0.5, 3, 8]} />
+        <meshStandardMaterial color="#2c3a35" roughness={0.85} />
+      </mesh>
+      {/* 靴子 */}
+      <mesh castShadow position={[-0.19, 0.1, 0.06]}>
+        <boxGeometry args={[0.24, 0.16, 0.36]} />
+        <meshStandardMaterial color="#1d2622" roughness={0.9} />
+      </mesh>
+      <mesh castShadow position={[0.19, 0.1, 0.06]}>
+        <boxGeometry args={[0.24, 0.16, 0.36]} />
+        <meshStandardMaterial color="#1d2622" roughness={0.9} />
+      </mesh>
+      {/* 躯干（颜色由 useFrame 按 isBoss/isLocal 覆写） */}
       <mesh castShadow position={[0, 1.05, 0]}>
         <capsuleGeometry args={[0.46, 1.05, 4, 10]} />
         <meshStandardMaterial color="#4f82c3" roughness={0.65} />
       </mesh>
+      {/* 胸甲 */}
+      <mesh castShadow position={[0, 1.3, 0.1]}>
+        <boxGeometry args={[0.66, 0.62, 0.44]} />
+        <meshStandardMaterial color="#37474a" roughness={0.55} metalness={0.25} />
+      </mesh>
+      {/* 腰带 + 弹药包 */}
+      <mesh castShadow position={[0, 0.86, 0]}>
+        <cylinderGeometry args={[0.47, 0.47, 0.13, 10]} />
+        <meshStandardMaterial color="#22292b" roughness={0.9} />
+      </mesh>
+      <mesh castShadow position={[-0.3, 0.84, 0.36]}>
+        <boxGeometry args={[0.16, 0.18, 0.12]} />
+        <meshStandardMaterial color="#4a3a28" roughness={0.85} />
+      </mesh>
+      {/* 肩垫 */}
+      <mesh castShadow position={[-0.52, 1.55, 0]}>
+        <sphereGeometry args={[0.2, 8, 6]} />
+        <meshStandardMaterial color="#37474a" roughness={0.6} metalness={0.2} />
+      </mesh>
+      <mesh castShadow position={[0.52, 1.55, 0]}>
+        <sphereGeometry args={[0.2, 8, 6]} />
+        <meshStandardMaterial color="#37474a" roughness={0.6} metalness={0.2} />
+      </mesh>
+      {/* 头 */}
       <mesh castShadow position={[0, 2.02, 0]}>
         <sphereGeometry args={[0.4, 12, 10]} />
         <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
+      </mesh>
+      {/* 头盔（略大的上半球，留出脸部） */}
+      <mesh castShadow position={[0, 2.12, -0.02]}>
+        <sphereGeometry args={[0.43, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62]} />
+        <meshStandardMaterial color="#2f3d34" roughness={0.75} />
+      </mesh>
+      {/* 护目镜（自发光，远处也能读出朝向） */}
+      <mesh position={[0, 2.04, 0.33]}>
+        <boxGeometry args={[0.5, 0.12, 0.1]} />
+        <meshStandardMaterial
+          color="#7fe0c0"
+          emissive="#7fe0c0"
+          emissiveIntensity={1.4}
+          roughness={0.25}
+          metalness={0.4}
+        />
       </mesh>
 
       {/* 武器 + 手臂：挂在角色右手侧，由 useFrame 驱动后坐/换弹动画 */}
@@ -1206,6 +1267,35 @@ function ActorSlot(props: {
         <mesh castShadow position={[-0.02, -0.02, 0.3]}>
           <sphereGeometry args={[0.08, 8, 6]} />
           <meshStandardMaterial color="#f4d2ae" roughness={0.75} />
+        </mesh>
+        {/* 上机匣导轨 */}
+        <mesh castShadow position={[0, 0.088, 0.02]}>
+          <boxGeometry args={[0.062, 0.04, 0.42]} />
+          <meshStandardMaterial color="#1a1d21" roughness={0.5} metalness={0.7} />
+        </mesh>
+        {/* 红点瞄具：底座 + 自发光镜片，远看能读出「这是把有瞄具的枪」 */}
+        <mesh castShadow position={[0, 0.15, 0.02]}>
+          <boxGeometry args={[0.07, 0.1, 0.11]} />
+          <meshStandardMaterial color="#24282d" roughness={0.45} metalness={0.6} />
+        </mesh>
+        <mesh position={[0, 0.17, 0.075]}>
+          <boxGeometry args={[0.05, 0.05, 0.012]} />
+          <meshStandardMaterial
+            color="#ff4a3d"
+            emissive="#ff4a3d"
+            emissiveIntensity={2.2}
+            roughness={0.2}
+          />
+        </mesh>
+        {/* 护木 */}
+        <mesh castShadow position={[0, 0.0, 0.28]}>
+          <boxGeometry args={[0.085, 0.08, 0.3]} />
+          <meshStandardMaterial color="#2b3036" roughness={0.7} />
+        </mesh>
+        {/* 枪托 */}
+        <mesh castShadow position={[0, -0.01, -0.36]}>
+          <boxGeometry args={[0.08, 0.13, 0.26]} />
+          <meshStandardMaterial color="#2b3036" roughness={0.75} />
         </mesh>
         {/* 枪口闪光 */}
         <mesh ref={muzzleRef} position={[0, 0.015, 0.62]} visible={false}>
