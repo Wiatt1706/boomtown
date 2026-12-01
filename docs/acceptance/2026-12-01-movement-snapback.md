@@ -46,6 +46,28 @@
 
 结论：**PASS**。移动单调、无回弹。
 
+## 第二轮修复（真人复测仍反馈「些许卡顿 + 回弹」）
+
+在 1.2m 硬吸附方案之上，又定位并修掉三个确定性来源：
+
+1. **UDP 乱序快照把本地位置拽回过去**：`onSnapshot` 原来无条件接受快照。geckos.io 走 UDP 不保证顺序，旧快照后到会让服务端位置瞬时倒退，触发校正回弹。改为丢弃 `serverTimeMs <= 已处理值` 的快照。
+2. **hitstop 冻结打断移动**：命中时 `frozenUntil` 让 CameraRig / ActorSlot 早 return 55ms，射击或被打时角色与镜头硬停。移除冻结机制，只保留镜头震动 + 音效 + 粒子。
+3. **HUD 15Hz 全量 re-render**：`onSnapshot` 每次都 `setRoom/setActors/setServerNow`，每 66ms 整页 React reconciliation，造成周期性主线程抖动。Canvas 仍用 ref 每帧读取；HUD 的 setState 节流到 10Hz。E 键交互距离与倒地音效改为即时计算，不受节流影响。
+
+同时：校正从「1.2m 硬吸附」改为「死区 0.8m 内完全不动 / 超出以 2.5/s 缓速消化 / 3m 以上瞬移」；ActorSlot 去掉每帧两次 `getObjectByName`；Effect 在无弹道/命中时短路；晕影降为 10Hz。
+
+### 定量验收（Edge headful + CDP，真实 canvas 点击与键盘）
+
+| 指标 | 结果 |
+|---|---|
+| 平均 FPS | 57.8 / 58.2（两次独立运行） |
+| 中位帧间隔 | 16.7ms；p95 16.8ms |
+| 前进期 Z 回退次数 | **0**（172 个采样帧、22 个不同 Z 值，两轮均 0） |
+| 松键后 Z 回退次数 | **0** |
+| 唯一异常 | 每轮开头约 t≈0.45s 一次 ~117ms 尖峰，为 three.js 首帧 shader 编译，一次性 |
+
+结论：移动单调、无回弹、帧率稳定在 58 FPS 左右。**PASS**。
+
 ## 边界
 
 - HUD 坐标是 15Hz 服务端快照，逐帧采样存在 0.2～1.2 单位的阶梯感，属采样粒度而非角色抖动。

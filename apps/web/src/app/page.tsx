@@ -46,6 +46,12 @@ const INTERACT_REASON: Record<string, string> = {
 
 const TRACER_LIFETIME_MS = 180;
 const NOTICE_LIFETIME_MS = 2400;
+/**
+ * HUD 面板的刷新间隔。15Hz 快照如果每次都全量 setState，
+ * 会每 66ms 触发一次整页 React reconciliation，造成周期性主线程抖动；
+ * HUD 只需人眼可读，10Hz 足够，Canvas 仍用 ref 每帧读取不受影响。
+ */
+const HUD_INTERVAL_MS = 100;
 
 /** Canvas 只读的游戏状态快照 —— 单一 ref，永不触发 React re-render */
 interface SceneSnapshotRef {
@@ -70,6 +76,8 @@ export default function Home() {
   const breathId = useRef(0);
   const previousHp = useRef(0);
   const playerIdRef = useRef("");
+  /** 上次刷新 HUD 的时间，用于把 setState 节流到 ~10Hz */
+  const hudThrottleRef = useRef(0);
 
   // Canvas 驱动 ref —— 所有回调只更新这个 ref，不触发 Canvas re-render
   const sceneStateRef = useRef<SceneSnapshotRef>({
@@ -116,12 +124,16 @@ export default function Home() {
           setRoom(event.room);
         },
         onSnapshot: (event) => {
-          // 关键：先更新 ref（Canvas useFrame 能立刻读到最新数据），再 setState（HUD 读）
+          // UDP 不保证到达顺序：丢弃比已处理更旧的快照，
+          // 否则乱序的旧快照会把本地角色位置拽回过去（表现为回弹）。
+          if (event.serverTimeMs <= sceneStateRef.current.serverNow) return;
+
+          const nowMs = performance.now();
+          // Canvas ref：每帧 useFrame 直接读，不参与 React 渲染
           sceneStateRef.current.actors = event.actors;
           sceneStateRef.current.room = event.room;
           sceneStateRef.current.serverNow = event.serverTimeMs;
-          // 过期清理：用一个时间间隔阈值，避免每帧都过滤
-          const nowMs = performance.now();
+          // 过期清理：用时间间隔阈值，避免每帧都过滤
           if (nowMs - sceneStateRef.current.lastShotsCullAt > 50) {
             sceneStateRef.current.shots = sceneStateRef.current.shots.filter(
               (s) => nowMs - s.receivedAt <= TRACER_LIFETIME_MS,
@@ -140,43 +152,49 @@ export default function Home() {
           if (sceneStateRef.current.breath && nowMs - sceneStateRef.current.breath.startedAt > sceneStateRef.current.breath.windupMs + sceneStateRef.current.breath.effectMs + 80) {
             sceneStateRef.current.breath = null;
           }
-          // 以下 setState 只给 HUD 面板（Crosshair、HP、冷却、结算）用
+
+          // E 键交互距离与倒地音效必须即时，不能被 HUD 节流拖慢
+          const localNow = event.actors.find((actor) => actor.playerId === playerIdRef.current);
+          localPosition.current = localNow?.position ?? null;
+          if (localNow) {
+            if (previousHp.current > 0 && localNow.hp <= 0) gameAudio.down();
+            previousHp.current = localNow.hp;
+          }
+
+          // 以下 setState 只给 HUD 面板（Crosshair、HP、冷却、结算）用，节流到 ~10Hz
+          if (nowMs - hudThrottleRef.current < HUD_INTERVAL_MS) return;
+          hudThrottleRef.current = nowMs;
+
           setRoom(event.room);
           setActors(event.actors);
           setServerNow(event.serverTimeMs);
-          const cutoff = performance.now() - TRACER_LIFETIME_MS;
+          const cutoff = nowMs - TRACER_LIFETIME_MS;
           setShots((previous) =>
             previous.some((shot) => shot.receivedAt < cutoff)
               ? previous.filter((shot) => shot.receivedAt >= cutoff)
               : previous,
           );
           setStomp((previous) =>
-            previous && performance.now() - previous.startedAt > previous.durationMs
+            previous && nowMs - previous.startedAt > previous.durationMs
               ? null
               : previous,
           );
           setBreath((previous) =>
             previous &&
-            performance.now() - previous.startedAt > previous.windupMs + previous.effectMs + 80
+            nowMs - previous.startedAt > previous.windupMs + previous.effectMs + 80
               ? null
               : previous,
           );
           setNotice((previous) =>
-            previous && performance.now() - previous.receivedAt > NOTICE_LIFETIME_MS
+            previous && nowMs - previous.receivedAt > NOTICE_LIFETIME_MS
               ? null
               : previous,
           );
-          // 清理过期命中粒子（0.5s）—— 复用上面已有的 nowMs
           setHits((previous) =>
             previous.length > 0 && previous.every((hit) => nowMs - hit.receivedAt > 500)
               ? previous.filter((hit) => nowMs - hit.receivedAt <= 500)
               : previous,
           );
-          const local = event.actors.find((actor) => actor.playerId === playerIdRef.current);
-          if (local) {
-            if (previousHp.current > 0 && local.hp <= 0) gameAudio.down();
-            previousHp.current = local.hp;
-          }
           if (event.room.phase === "FIGHTING") {
             setRoundSummary((previous) => (previous ? null : previous));
           }
@@ -315,10 +333,6 @@ export default function Home() {
       ? Math.max(0, Math.ceil((room.phaseEndsAtMs - serverNow) / 1000))
       : null;
   const hitMarker = hitMarkerAt > 0 && performance.now() - hitMarkerAt < 200;
-
-  useEffect(() => {
-    localPosition.current = localActor?.position ?? null;
-  }, [localActor]);
 
   return (
     <main className="game-shell">

@@ -61,11 +61,16 @@ function clampAxis(value: number, radius: number, halfSize: number): number {
 }
 
 /**
- * 客户端预测永远领先服务端约一个快照往返（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m）。
- * 这是预测的本意，不是错误。只有偏差大到无法用网络滞后解释时
- * （撞墙卡住、传送、击退、复活）才一次性吸附。
+ * 客户端预测与服务端速度、碰撞完全一致，正常情况下两者偏差恒定在
+ * 「一个快照往返」的量级（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m），这是预测的本意。
+ *
+ * - 死区内（< 0.8m）：完全不动，避免任何逐快照回拉。
+ * - 死区外、瞬移线下：极小速率缓慢消化，只用于抹平丢包/撞墙造成的持续漂移。
+ * - 瞬移线以上（撞墙卡死、传送、击退、复活）：一次性对齐，避免穿模。
  */
-const SEPARATION_SNAP_M = 1.2;
+const SEPARATION_DEADZONE_M = 0.8;
+const SEPARATION_SNAP_M = 3.0;
+const SEPARATION_SMOOTH_RATE = 2.5;
 
 interface LookRef {
   current: LookState;
@@ -125,12 +130,11 @@ interface SnapshotFrame {
   serverTimeMs: number;
 }
 
-/** 命中停顿共享 ref：所有 useFrame 在 frozenUntil 之前早 return */
+/** 命中震屏共享 ref：命中时给一次衰减震动，不再冻结任何模拟/渲染 */
 interface HitstopRef {
   current: {
     intensity: number;
     time: number;
-    frozenUntil: number;
     lastHitCount: number;
   };
 }
@@ -153,11 +157,10 @@ export const GameScene = React.memo(function GameScene({ sceneStateRef, look, ke
   const snapHistory = useRef<SnapshotFrame[]>([]);
   const lastPushedServerTime = useRef(0);
 
-  // ---------- 震屏 + hitstop ----------
+  // ---------- 震屏 ----------
   const shakeRef = useRef<HitstopRef["current"]>({
     intensity: 0,
     time: 0,
-    frozenUntil: 0,
     lastHitCount: 0,
   });
 
@@ -355,7 +358,6 @@ function CameraRig({
     if (!sid.localPlayerId) return;
     const localActor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
     if (!localActor) return;
-    if (performance.now() < shakeRef.current.frozenUntil) return;
     const dt = Math.min(deltaRaw, 0.05);
     const st = localStateRef.current;
 
@@ -419,14 +421,22 @@ function CameraRig({
       st.pos.y = localActor.position.y;
     }
 
-    // ---------- 服务端校正：只在大偏差时一次性吸附 ----------
-    // 小偏差 = 客户端预测领先一个快照往返，属于正常现象，绝不逐帧拉回；
-    // 大偏差 = 撞墙/传送/击退/复活，直接对齐，避免穿模。
+    // ---------- 服务端校正：死区内不动，超出缓速消化，大偏差瞬移 ----------
+    // 小偏差是「客户端预测领先一个快照往返」，属于正常现象，绝不逐帧拉回；
+    // 否则每 66ms 就把角色往回拽一次，表现为持续卡顿与回弹。
     const dx = localActor.position.x - st.pos.x;
     const dz = localActor.position.z - st.pos.z;
-    if (dx * dx + dz * dz >= SEPARATION_SNAP_M * SEPARATION_SNAP_M) {
+    const dist = Math.hypot(dx, dz);
+    if (dist >= SEPARATION_SNAP_M) {
+      // 撞墙卡死 / 传送 / 击退 / 复活：直接对齐，避免客户端穿模
       st.pos.x = localActor.position.x;
       st.pos.z = localActor.position.z;
+    } else if (dist > SEPARATION_DEADZONE_M) {
+      // 持续漂移：只消化超出死区的那部分，且用极小速率，肉眼不可感
+      const k = 1 - Math.exp(-SEPARATION_SMOOTH_RATE * dt);
+      const excess = (dist - SEPARATION_DEADZONE_M) / dist;
+      st.pos.x += dx * excess * k;
+      st.pos.z += dz * excess * k;
     }
 
     // ---------- 6) 相机跟随 st.pos（唯一真值）----------
@@ -493,7 +503,6 @@ function ShotTracer({ from, to, hitstopRef }: { from: Vec3; to: Vec3; hitstopRef
   );
 
   useFrame(() => {
-    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const t = (performance.now() - startTime.current) / 180;
     const fade = Math.max(0, 1 - t);
     if (refs.current.main) {
@@ -631,7 +640,6 @@ function HitSpark({
 
   useFrame((_, delta) => {
     if (!particlesRef.current) return;
-    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const elapsed = (performance.now() - startTime) / 1000;
     if (elapsed > 0.4) {
       particlesRef.current.visible = false;
@@ -685,7 +693,6 @@ function StompWarning({
   const mesh = useRef<THREE.Mesh>(null);
 
   useFrame(() => {
-    if (performance.now() < hitstopRef.current.frozenUntil) return;
     if (!mesh.current) return;
     const progress = durationMs <= 0 ? 1 : (performance.now() - startedAt) / durationMs;
     const scale = 1.2 + Math.min(1, Math.max(0, progress)) * 6.8;
@@ -838,7 +845,6 @@ function BreathEffect({
   const width = 3.2;
 
   useFrame(() => {
-    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const elapsed = performance.now() - state.startedAt;
     const windup = Math.max(1, state.windupMs);
     const progress = Math.min(1, Math.max(0, elapsed / windup));
@@ -897,31 +903,22 @@ function ActorSlot(props: {
   localStateRef: React.MutableRefObject<LocalMotionState>;
   localPlayerId: string;
 }) {
-  const { slotIndex, sceneStateRef, look, snapHistory, shakeRef, localStateRef } = props;
+  const { slotIndex, sceneStateRef, look, snapHistory, localStateRef } = props;
   const group = useRef<THREE.Group>(null);
-  const slotPlayerIdRef = useRef<string | null>(null);
+  const burnRingRef = useRef<THREE.Mesh>(null);
+  const localRingRef = useRef<THREE.Mesh>(null);
 
   useFrame(() => {
     if (!group.current) return;
-    if (performance.now() < shakeRef.current.frozenUntil) return;
     const sid = sceneStateRef.current;
     const actor = sid.actors[slotIndex];
 
     if (!actor) {
       group.current.visible = false;
-      slotPlayerIdRef.current = null;
       return;
     }
 
-    // 新 actor 进入 slot（playerId 变了）→ 重置插值状态
-    if (slotPlayerIdRef.current !== actor.playerId) {
-      slotPlayerIdRef.current = actor.playerId;
-    }
-
     const isLocal = actor.playerId === sid.localPlayerId;
-    const isBoss = sid.room?.bossId === actor.playerId;
-    // 让 mesh 根据 boss/guard 切颜色 — 用 userData 标记，走 useFrame 里 group.traverse 改 material 太麻烦
-    // 简化：让整个组 visible，子 mesh 的颜色根据 role 区分（静态）
     group.current.visible = true;
 
     if (isLocal) {
@@ -961,22 +958,20 @@ function ActorSlot(props: {
       }
     }
 
-    // 动态更新灼烧光环 visibility
-    const burnRing = group.current.getObjectByName("burnRing");
-    if (burnRing) burnRing.visible = actor.burnUntilMs > 0;
-    const localRing = group.current.getObjectByName("localRing");
-    if (localRing) localRing.visible = isLocal;
+    // 动态更新灼烧光环 / 本地标识环
+    if (burnRingRef.current) burnRingRef.current.visible = actor.burnUntilMs > 0;
+    if (localRingRef.current) localRingRef.current.visible = isLocal;
   });
 
   return (
     <group ref={group} visible={false}>
       {/* 灼烧光环 — 运行时根据 actor.burnUntilMs 切换 visible */}
-      <mesh name="burnRing" rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]} visible={false}>
+      <mesh ref={burnRingRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]} visible={false}>
         <ringGeometry args={[0.8, 1.05, 32]} />
         <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
       </mesh>
       {/* 本地标识环 — 运行时根据 isLocal 切换 */}
-      <mesh name="localRing" rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]} visible={false}>
+      <mesh ref={localRingRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]} visible={false}>
         <ringGeometry args={[0.75, 0.95, 32]} />
         <meshBasicMaterial color="#fff4a8" transparent opacity={0.9} />
       </mesh>
@@ -1027,20 +1022,17 @@ function Effect(props: {
       if (snapHistory.current.length > 4) snapHistory.current.shift();
     }
 
-    // ---------- 2) hitstop 触发：hits 数组长度变化 ----------
+    // ---------- 2) 命中震屏：hits 数组增长时给一次衰减震动 ----------
     if (sid.hits.length > shakeRef.current.lastHitCount) {
       shakeRef.current.intensity = 0.45;
       shakeRef.current.time = performance.now();
-      shakeRef.current.frozenUntil = performance.now() + 55;
       shakeRef.current.lastHitCount = sid.hits.length;
     } else if (sid.hits.length < shakeRef.current.lastHitCount) {
       shakeRef.current.lastHitCount = sid.hits.length;
     }
 
-    if (performance.now() < shakeRef.current.frozenUntil) return;
-
     // ---------- 3) ShotTracer 动态创建/回收 ----------
-    if (effectsGroup.current) {
+    if (effectsGroup.current && (sid.shots.length > 0 || shotObjectsRef.current.size > 0)) {
       const currentShotIds = new Set(sid.shots.map((s) => s.id));
       // 回收过期
       for (const [id, obj] of shotObjectsRef.current) {
@@ -1086,7 +1078,7 @@ function Effect(props: {
     }
 
     // ---------- 4) HitSpark 动态创建/回收 ----------
-    if (effectsGroup.current) {
+    if (effectsGroup.current && (sid.hits.length > 0 || hitObjectsRef.current.size > 0)) {
       const currentHitIds = new Set(sid.hits.map((h) => h.id));
       for (const [id, obj] of hitObjectsRef.current) {
         if (!currentHitIds.has(id)) {
@@ -1146,14 +1138,20 @@ function VignetteOverlay(props: {
 
   useEffect(() => {
     let rafId = 0;
+    let last = 0;
     const tick = () => {
-      const sid = sceneStateRef.current;
-      if (sid.localPlayerId) {
-        const actor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
-        if (actor && actor.maxHp > 0 && divRef.current) {
-          const ratio = actor.hp / actor.maxHp;
-          const intensity = Math.max(0, (0.7 - ratio) / 0.7) * 0.55;
-          divRef.current.style.setProperty("opacity", intensity.toFixed(3));
+      // 血色晕影只是视觉提示，10Hz 足够，避免每帧做数组查找
+      const now = performance.now();
+      if (now - last >= 100) {
+        last = now;
+        const sid = sceneStateRef.current;
+        if (sid.localPlayerId) {
+          const actor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
+          if (actor && actor.maxHp > 0 && divRef.current) {
+            const ratio = actor.hp / actor.maxHp;
+            const intensity = Math.max(0, (0.7 - ratio) / 0.7) * 0.55;
+            divRef.current.style.setProperty("opacity", intensity.toFixed(3));
+          }
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -1215,7 +1213,6 @@ function ActorMesh({
 
   useFrame((_, delta) => {
     if (!group.current) return;
-    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const snap = snapHistory.current;
 
     if (isLocal && localState) {
