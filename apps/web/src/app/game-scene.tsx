@@ -148,24 +148,17 @@ export function GameScene({
     shakeRef.current.lastHitCount = hits.length;
   }, [hits.length]);
 
-  // ---------- 单一真值：本地角色的运动学状态（位置+速度+跳跃）----------
-  // 经验：对速度做低通滤波（desiredVel → curVel），而不是对位移硬拉；
-  // 否则每帧被校正 1/3 误差，视觉上就是一卡卡的。
+  // ---------- 单一真值：本地角色的运动学状态 ----------
+  // 客户端预测公式 = sendInput 的 move 向量 × speed × dt（跟服务端逐字同构）
   interface LocalMotionState {
     pos: THREE.Vector3;
-    /** XZ 平面速度向量 */
-    velXZ: THREE.Vector3;
-    /** 跳跃竖直速度（向上为正） */
     velY: number;
     grounded: boolean;
-    /** 上次收到的服务端快照位置，用于 soft 校正 */
     lastServerPos: THREE.Vector3;
-    /** Space 边沿触发：只在按下瞬间跳一次 */
     prevSpace: boolean;
   }
   const localStateRef = useRef<LocalMotionState>({
     pos: new THREE.Vector3(),
-    velXZ: new THREE.Vector3(),
     velY: 0,
     grounded: true,
     lastServerPos: new THREE.Vector3(),
@@ -395,7 +388,6 @@ function CameraRig({
   shakeRef: HitstopRef;
   localState: React.MutableRefObject<{
     pos: THREE.Vector3;
-    velXZ: THREE.Vector3;
     velY: number;
     grounded: boolean;
     lastServerPos: THREE.Vector3;
@@ -406,7 +398,6 @@ function CameraRig({
   const forward = useMemo(() => new THREE.Vector3(), []);
   const desired = useMemo(() => new THREE.Vector3(), []);
   const shakeOffset = useMemo(() => new THREE.Vector3(), []);
-  const desiredVel = useMemo(() => new THREE.Vector3(), []);
   const initialized = useRef(false);
 
   const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
@@ -417,30 +408,27 @@ function CameraRig({
     const dt = Math.min(deltaRaw, 0.05);
     const st = localState.current;
 
-    // ---------- 1) 输入 → desiredVel（目标速度）----------
+    // =====================================================================
+    // 客户端预测公式 = 服务端权威公式 = game-network.ts sendInput 逐字一致
+    // forward/right 方向向量必须跟 sendInput 相同：
+    //   forward = { x: -sin(yaw), z: -cos(yaw) }   ← yaw=0 朝 +Z
+    //   right   = { x:  cos(yaw), z: -sin(yaw) }
+    // pos += (forward*f + right*s) * speed * sprint * dt  ← 直接积分，无低通
+    // =====================================================================
     if (actor.hp > 0) {
       const yaw = look.current.yaw;
       const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
       const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
       const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
-      // 世界坐标：yaw=0 朝 +Z（服务端约定）
-      // 前向 = (sin(yaw), 0, cos(yaw))，右向 = (cos(yaw), 0, -sin(yaw))
-      desiredVel.set(
-        Math.sin(yaw) * f + Math.cos(yaw) * s,
-        0,
-        Math.cos(yaw) * f - Math.sin(yaw) * s,
-      ).multiplyScalar(speed * sprint);
-    } else {
-      desiredVel.set(0, 0, 0);
+      const fx = -Math.sin(yaw);
+      const fz = -Math.cos(yaw);
+      const rx = Math.cos(yaw);
+      const rz = -Math.sin(yaw);
+      st.pos.x += (fx * f + rx * s) * speed * sprint * dt;
+      st.pos.z += (fz * f + rz * s) * speed * sprint * dt;
     }
 
-    // ---------- 2) 速度低通（desiredVel → curVel），加减速更丝滑 ----------
-    // k=10 → 60fps 时每帧 lerp 1/6 误差，30fps 时 lerp 1/2 误差
-    const velLerpK = 1 - Math.exp(-10 * dt);
-    st.velXZ.x += (desiredVel.x - st.velXZ.x) * velLerpK;
-    st.velXZ.z += (desiredVel.z - st.velXZ.z) * velLerpK;
-
-    // ---------- 3) 跳跃（Space 边沿触发）----------
+    // ---------- 跳跃（Space 边沿触发）----------
     const spaceNow = keys.has("Space");
     if (spaceNow && !st.prevSpace && st.grounded && actor.hp > 0) {
       st.velY = 6;
@@ -459,26 +447,16 @@ function CameraRig({
       st.pos.y = actor.position.y;
     }
 
-    // ---------- 4) 位置积分 ----------
-    st.pos.x += st.velXZ.x * dt;
-    st.pos.z += st.velXZ.z * dt;
-
-    // ---------- 5) 服务端校正：对速度软收敛 ----------
+    // ---------- 服务端校正：只有偏差 ≥ 0.25m 才直接吸附 ----------
+    // 绝大多数时候客户端预测和服务端走的完全一样，偏差 < 0.1m，完全不管！
+    // 只有传送/击退/复活这类大跳，或者长时间丢包漂移，才 snap 一下。
     if (st.lastServerPos.distanceToSquared(actor.position) > 0.0001) {
       const dx = actor.position.x - st.pos.x;
       const dz = actor.position.z - st.pos.z;
       const dist = Math.hypot(dx, dz);
-      if (dist > 0.5) {
+      if (dist >= 0.25) {
         st.pos.x = actor.position.x;
         st.pos.z = actor.position.z;
-        st.velXZ.set(0, 0, 0);
-      } else if (dist > 0.04) {
-        const rttEstimate = 0.12;
-        const targetVelX = dx / rttEstimate;
-        const targetVelZ = dz / rttEstimate;
-        const corrK = 1 - Math.exp(-6 * dt);
-        st.velXZ.x += (targetVelX - st.velXZ.x) * corrK;
-        st.velXZ.z += (targetVelZ - st.velXZ.z) * corrK;
       }
       st.lastServerPos.copy(actor.position);
     }
