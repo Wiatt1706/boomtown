@@ -8,6 +8,7 @@ import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
 import { MOVEMENT, PROTOCOL } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
 import type { LookState } from "./game-network";
+import { gameAudio } from "./audio";
 
 const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
   const xs = building.footprint.points.map(([x]) => x);
@@ -132,6 +133,10 @@ interface GameSceneProps {
     hits: HitSparkState[];
     serverNow: number;
     localPlayerId: string;
+    /** 本地角色最近一次开火时间戳（驱动武器后坐） */
+    localShotAt: number;
+    /** 本地角色最近一次换弹按键时间戳（驱动换弹动画） */
+    reloadAt: number;
   }>;
   look: LookRef;
   keys: Set<string>;
@@ -275,6 +280,8 @@ export const GameScene = React.memo(function GameScene({ sceneStateRef, look, ke
       </Canvas>
       {/* vignette —— useFrame 里直接更新 style.opacity，绕开 React */}
       <VignetteOverlay sceneStateRef={sceneStateRef} localPlayerId={sceneStateRef.current.localPlayerId} />
+      {/* 准心扩散 —— rAF 每帧写 CSS 变量，CSS transition 负责平滑 */}
+      <CrosshairSpread sceneStateRef={sceneStateRef} look={look} keys={keys} />
     </div>
   );
 });
@@ -508,7 +515,12 @@ function CameraRig({
     const bobActive = inputActive && st.grounded && !ads;
     if (bobActive) {
       const bobSpeed = isSprinting ? BOB_SPEED_SPRINT : BOB_SPEED_WALK;
+      const prevPhase = bobPhaseRef.current;
       bobPhaseRef.current += bobSpeed * dt * Math.PI * 2;
+      // 每跨过 π 的整数倍（一步落地）触发一次脚步
+      if (Math.floor(prevPhase / Math.PI) !== Math.floor(bobPhaseRef.current / Math.PI)) {
+        gameAudio.footstep(isSprinting);
+      }
     } else {
       // 不移动时缓慢衰减到 0，让 stop→move 过渡自然
       bobPhaseRef.current *= Math.exp(-3 * dt);
@@ -1016,6 +1028,14 @@ function ActorSlot(props: {
   const group = useRef<THREE.Group>(null);
   const burnRingRef = useRef<THREE.Mesh>(null);
   const localRingRef = useRef<THREE.Mesh>(null);
+  const weaponRef = useRef<THREE.Group>(null);
+  const muzzleRef = useRef<THREE.Mesh>(null);
+  /** 武器动画状态：后坐偏移、开火闪光剩余时间、换弹进度 */
+  const weaponKickRef = useRef(0);
+  const muzzleUntilRef = useRef(0);
+  const reloadStartRef = useRef(0);
+  const lastShotSeenRef = useRef(0);
+  const lastReloadSeenRef = useRef(0);
 
   useFrame(() => {
     if (!group.current) return;
@@ -1070,6 +1090,63 @@ function ActorSlot(props: {
     // 动态更新灼烧光环 / 本地标识环
     if (burnRingRef.current) burnRingRef.current.visible = actor.burnUntilMs > 0;
     if (localRingRef.current) localRingRef.current.visible = isLocal;
+
+    // ---------- 武器动画（只有本地角色走这套即时反馈）----------
+    if (weaponRef.current) {
+      const sid2 = sceneStateRef.current;
+
+      if (isLocal) {
+        // 开火边沿：触发后坐 + 枪口闪光
+        if (sid2.localShotAt !== lastShotSeenRef.current) {
+          lastShotSeenRef.current = sid2.localShotAt;
+          weaponKickRef.current = 1;
+          muzzleUntilRef.current = performance.now() + 55;
+        }
+        // 换弹边沿：触发 ~650ms 的下沉旋转动画
+        if (sid2.reloadAt !== lastReloadSeenRef.current) {
+          lastReloadSeenRef.current = sid2.reloadAt;
+          reloadStartRef.current = performance.now();
+        }
+      }
+
+      // 换弹进度 0→1→0（前 40% 下沉，后 60% 回位）
+      const reloadElapsed = performance.now() - reloadStartRef.current;
+      const reloadActive = reloadStartRef.current > 0 && reloadElapsed < 650;
+      let reloadSink = 0;
+      let reloadRoll = 0;
+      if (reloadActive) {
+        const t = reloadElapsed / 650;
+        // 先下后上，用正弦包络
+        const envelope = Math.sin(Math.min(1, t) * Math.PI);
+        reloadSink = envelope * 0.28;
+        reloadRoll = envelope * 0.7;
+      }
+
+      // 后坐衰减（18/s 指数）
+      weaponKickRef.current *= Math.exp(-18 * 0.016);
+      const kick = weaponKickRef.current;
+
+      weaponRef.current.position.set(
+        -0.38,                 // 挂在角色右手侧
+        1.02 - reloadSink,     // 胸口高度，换弹时下沉
+        0.42 - kick * 0.12,    // 略微前伸，后坐时后移
+      );
+      weaponRef.current.rotation.set(
+        -kick * 0.28,          // 后坐时枪口上扬
+        -reloadRoll,           // 换弹时枪身侧翻
+        0,
+      );
+
+      // 枪口闪光
+      if (muzzleRef.current) {
+        const firing = performance.now() < muzzleUntilRef.current;
+        muzzleRef.current.visible = firing;
+        if (firing) {
+          const mat = muzzleRef.current.material as THREE.MeshBasicMaterial;
+          mat.opacity = 0.55 + Math.random() * 0.45;
+        }
+      }
+    }
   });
 
   return (
@@ -1093,6 +1170,45 @@ function ActorSlot(props: {
         <sphereGeometry args={[0.4, 12, 10]} />
         <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
       </mesh>
+
+      {/* 武器 + 手臂：挂在角色右手侧，由 useFrame 驱动后坐/换弹动画 */}
+      <group ref={weaponRef} position={[-0.38, 1.02, 0.42]}>
+        {/* 枪身 */}
+        <mesh castShadow position={[0, 0, 0]}>
+          <boxGeometry args={[0.1, 0.13, 0.52]} />
+          <meshStandardMaterial color="#3a3f47" roughness={0.55} metalness={0.35} />
+        </mesh>
+        {/* 枪管 */}
+        <mesh castShadow position={[0, 0.015, 0.42]}>
+          <boxGeometry args={[0.055, 0.055, 0.34]} />
+          <meshStandardMaterial color="#22262b" roughness={0.4} metalness={0.6} />
+        </mesh>
+        {/* 弹匣 */}
+        <mesh castShadow position={[0, -0.14, 0.02]}>
+          <boxGeometry args={[0.075, 0.2, 0.13]} />
+          <meshStandardMaterial color="#4a3a28" roughness={0.8} />
+        </mesh>
+        {/* 握把 */}
+        <mesh castShadow position={[0, -0.13, -0.14]} rotation={[0.28, 0, 0]}>
+          <boxGeometry args={[0.07, 0.18, 0.1]} />
+          <meshStandardMaterial color="#2e3238" roughness={0.85} />
+        </mesh>
+        {/* 右手 */}
+        <mesh castShadow position={[0.045, -0.1, -0.12]}>
+          <sphereGeometry args={[0.085, 8, 6]} />
+          <meshStandardMaterial color="#f4d2ae" roughness={0.75} />
+        </mesh>
+        {/* 左手（护木） */}
+        <mesh castShadow position={[-0.02, -0.02, 0.3]}>
+          <sphereGeometry args={[0.08, 8, 6]} />
+          <meshStandardMaterial color="#f4d2ae" roughness={0.75} />
+        </mesh>
+        {/* 枪口闪光 */}
+        <mesh ref={muzzleRef} position={[0, 0.015, 0.62]} visible={false}>
+          <sphereGeometry args={[0.16, 8, 6]} />
+          <meshBasicMaterial color="#ffe9a8" transparent opacity={0.9} depthWrite={false} />
+        </mesh>
+      </group>
     </group>
   );
 }
@@ -1236,6 +1352,59 @@ function Effect(props: {
   });
 
   return <group ref={effectsGroup} />;
+}
+
+/* ========================================================================= */
+/* CrosshairSpread — 准心扩散：移动/跳跃/射击时变大，ADS 时收缩               */
+/* 直接写 documentElement 的 CSS 变量，完全绕开 React 渲染                     */
+/* ========================================================================= */
+
+function CrosshairSpread(props: {
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
+  look: LookRef;
+  keys: Set<string>;
+}) {
+  const { sceneStateRef, look, keys } = props;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    let rafId = 0;
+    let spread = 0;
+    let lastShotAt = 0;
+
+    const tick = () => {
+      const sid = sceneStateRef.current;
+      const ads = !!look.current.ads;
+      const moving =
+        keys.has("KeyW") || keys.has("KeyA") || keys.has("KeyS") || keys.has("KeyD");
+      const sprinting = keys.has("ShiftLeft") || keys.has("ShiftRight");
+      const airborne = sid.actors.some(
+        (a) => a.playerId === sid.localPlayerId && a.position.y > 0.05,
+      );
+
+      // 目标扩散量（像素）：ADS 收拢，移动展开，冲刺更大，跳跃最大
+      let target = 0;
+      if (ads) target = 0;
+      else if (airborne) target = 10;
+      else if (moving) target = sprinting ? 8 : 4.5;
+
+      // 开火瞬间额外抖开，随后快速回落
+      if (sid.localShotAt !== lastShotAt) {
+        lastShotAt = sid.localShotAt;
+        spread = Math.min(14, spread + 5);
+      }
+
+      // 指数趋近目标，开火抖动自然衰减
+      spread += (target - spread) * 0.22;
+      root.style.setProperty("--xhair-spread", spread.toFixed(2) + "px");
+
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [sceneStateRef, look, keys]);
+
+  return null;
 }
 
 /* ========================================================================= */

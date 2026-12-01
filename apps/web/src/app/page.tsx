@@ -65,6 +65,10 @@ interface SceneSnapshotRef {
   localPlayerId: string;
   lastShotsCullAt: number;
   lastHitsCullAt: number;
+  /** 本地角色最近一次开火的时间戳，驱动武器后坐动画 */
+  localShotAt: number;
+  /** 本地角色最近一次换弹按键的时间戳，驱动换弹动画 */
+  reloadAt: number;
 }
 
 export default function Home() {
@@ -91,6 +95,8 @@ export default function Home() {
     localPlayerId: "",
     lastShotsCullAt: 0,
     lastHitsCullAt: 0,
+    localShotAt: 0,
+    reloadAt: 0,
   });
 
   const [playerId, setPlayerId] = useState("");
@@ -218,6 +224,7 @@ export default function Home() {
             { id: ++shotId.current, from: event.from, to: event.to, receivedAt },
           ]);
           if (event.playerId === playerIdRef.current) {
+            sceneStateRef.current.localShotAt = performance.now();
             gameAudio.shot();
           }
           if (event.hitPlayerId) {
@@ -288,7 +295,15 @@ export default function Home() {
     );
     network.current = client;
     client.start();
+    // R 换弹的视觉/音效反馈（服务端另行权威处理换弹）
+    const onReloadKey = (event: KeyboardEvent) => {
+      if (event.code !== "KeyR" || event.repeat) return;
+      sceneStateRef.current.reloadAt = performance.now();
+      gameAudio.reload();
+    };
+    window.addEventListener("keydown", onReloadKey);
     return () => {
+      window.removeEventListener("keydown", onReloadKey);
       client.destroy();
       network.current = null;
     };

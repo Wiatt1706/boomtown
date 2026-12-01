@@ -228,13 +228,41 @@ h1 {
   z-index: 3;
   top: 50%;
   left: 50%;
-  width: 6px;
-  height: 6px;
-  margin: -3px 0 0 -3px;
+  /* 由 Canvas 内 rAF 写入 --xhair-spread / --xhair-size，随移动与 ADS 平滑扩散 */
+  --xhair-spread: 0px;
+  --xhair-size: 6px;
+  width: var(--xhair-size);
+  height: var(--xhair-size);
+  margin: calc(var(--xhair-size) / -2) 0 0 calc(var(--xhair-size) / -2);
   border-radius: 50%;
   background: rgb(255 255 255 / 80%);
   box-shadow: 0 0 0 1px rgb(23 37 42 / 35%);
   pointer-events: none;
+  transition: width 90ms linear, height 90ms linear, margin 90ms linear, opacity 90ms linear;
+}
+
+/* 四条扩散刻线：准心扩散时向外推开，静止/ADS 时收回 */
+.crosshair::before,
+.crosshair::after {
+  content: "";
+  position: absolute;
+  background: rgb(255 255 255 / 78%);
+  box-shadow: 0 0 2px rgb(23 37 42 / 45%);
+  transition: transform 90ms linear;
+}
+.crosshair::before {
+  left: 50%;
+  top: calc(var(--xhair-spread) * -1 - 8px);
+  width: 2px;
+  height: 7px;
+  margin-left: -1px;
+}
+.crosshair::after {
+  left: calc(var(--xhair-spread) * -1 - 8px);
+  top: 50%;
+  width: 7px;
+  height: 2px;
+  margin-top: -1px;
 }
 
 .crosshair.hit {
@@ -245,6 +273,7 @@ h1 {
   border-radius: 50%;
   background: transparent;
   box-shadow: 0 0 14px rgb(255 138 92 / 80%);
+  --xhair-spread: 0px;
 }
 
 .round-summary {

@@ -85,6 +85,22 @@ class GameAudio {
     this.noise(0.05, 0.03, 1800);
   }
 
+  /** 脚步：短促低频噪声，左右脚交替时略微变调，避免机械重复 */
+  footstep(sprinting: boolean): void {
+    const base = sprinting ? 96 : 128;
+    this.tone(base, 0.055, "sine", sprinting ? 0.035 : 0.022, base * 0.55);
+    this.noise(sprinting ? 0.06 : 0.045, sprinting ? 0.028 : 0.016, 520);
+  }
+
+  /** 换弹：弹匣脱出 + 推入两段机械声 */
+  reload(): void {
+    this.tone(320, 0.05, "square", 0.03, 180);
+    window.setTimeout(() => {
+      this.tone(190, 0.06, "square", 0.035, 260);
+      this.noise(0.035, 0.02, 2400);
+    }, 260);
+  }
+
   hit(): void {
     this.tone(920, 0.06, "triangle", 0.05, 620);
   }
