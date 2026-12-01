@@ -24,6 +24,8 @@ blocked: none
 
 - **W10 射击手感升级（2026-12-01）**：Walk Bob（走路 10Hz ±5cm / 冲刺 14Hz ±9cm）、右键 ADS（FOV 70°→45°、相机 8.5→4.2、灵敏度 0.35x、禁用 Bob）、View Kick + Recovery（0.012 rad 上抬，22/s 指数回落）、动态 FOV（基准 70° / 冲刺 82° / ADS 45°）。随后补齐：角色手持武器模型（枪身/枪管/弹匣/握把/双手）、开火后坐与枪口闪光、R 换弹 650ms 下沉侧翻动画、准心扩散（idle 0 / 行走 4.5px / 冲刺 8px / 跳跃 10px / ADS 0px + 开火抖开）、脚步与换弹音效。验收 PASS：武器可见、准心扩散三态正确、换弹动画生效。
 
+- **W10 视觉体系移植（2026-12-01）**：参考 `几猫国产3A大作_V1.html` 的设计资产。已落地：① 设计 token（`--ink/--bone/--signal/--alarm/--steel`、统一动效曲线 `cubic-bezier(.2,.7,.2,1)`、中文优先字体栈）；② 全屏胶片颗粒（SVG feTurbulence，零依赖）；③ 低血量晕影升级为双层渐变 + 1.5s 心跳脉冲；④ `local-hud` 与所有 HUD 卡片统一为暗色玻璃 + 信号橙 + tabular-nums。⑤ `PostFX`（three 自带 EffectComposer + UnrealBloomPass）**默认关闭**，`?fx=1` 开启——实测无 GPU 加速时 bloom 使 57.8→4.2 FPS，故流畅度优先。验收：默认配置 59.9 FPS / 帧间隔 16.6～16.8ms。
+
 ## 正在做
 
 无。局域网地址 `http://10.51.200.87:3001` 已可游玩，移动回弹已修复，等待真人试玩反馈。
