@@ -35,6 +35,17 @@ input {
   inset: 0;
 }
 
+/* 低血量 vignette 红屏 */
+.vignette-overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  background: radial-gradient(ellipse at center, transparent 50%, rgba(180, 20, 20, 0.85) 100%);
+  transition: opacity 160ms linear;
+  will-change: opacity;
+}
+
 .top-hud,
 .boss-hud,
 .round-hud,

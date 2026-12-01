@@ -84,6 +84,16 @@ interface SnapshotFrame {
   serverTimeMs: number;
 }
 
+/** 命中停顿共享 ref：所有 useFrame 在 frozenUntil 之前早 return */
+interface HitstopRef {
+  current: {
+    intensity: number;
+    time: number;
+    frozenUntil: number;
+    lastHitCount: number;
+  };
+}
+
 export function GameScene({
   actors,
   room,
@@ -121,11 +131,11 @@ export function GameScene({
     if (snapHistory.current.length > 4) snapHistory.current.shift();
   }, [serverNow, actorsMap]);
 
-  // ---------- 震屏 ref ----------
+  // ---------- 震屏 + hitstop ref ----------
   const shakeRef = useRef({
     intensity: 0,
     time: 0,
-    /** 上一帧命中事件，用来判断是否有新 hit 触发震屏 */
+    frozenUntil: 0,
     lastHitCount: 0,
   });
   useEffect(() => {
@@ -133,9 +143,19 @@ export function GameScene({
     if (hits.length > shakeRef.current.lastHitCount) {
       shakeRef.current.intensity = 0.45;
       shakeRef.current.time = performance.now();
+      // 命中停顿 ~55ms，制造"啪"的手感；冻结期间所有 useFrame 早 return
+      shakeRef.current.frozenUntil = performance.now() + 55;
     }
     shakeRef.current.lastHitCount = hits.length;
   }, [hits.length]);
+
+  // ---------- 低血量 vignette 强度 ----------
+  const vignetteAlpha = useMemo(() => {
+    if (!localActor || localActor.maxHp <= 0) return 0;
+    const ratio = localActor.hp / localActor.maxHp;
+    // HP 低于 70% 才开始出现，降到 0 时 vignette 强度 0.55
+    return Math.max(0, (0.7 - ratio) / 0.7) * 0.55;
+  }, [localActor?.hp, localActor?.maxHp]);
 
   return (
     <div className="game-scene" aria-label="小镇三维游戏场景">
@@ -213,11 +233,12 @@ export function GameScene({
               keys={keys}
               isLocalBoss={actor.playerId === room?.bossId && actor.playerId === localPlayerId}
               snapHistory={snapHistory}
+              hitstopRef={shakeRef}
             />
           );
         })}
         {shots.map((shot) => (
-          <ShotTracer key={shot.id} from={shot.from} to={shot.to} />
+          <ShotTracer key={shot.id} from={shot.from} to={shot.to} hitstopRef={shakeRef} />
         ))}
         {stomp && bossActor && (
           <StompWarning
@@ -225,13 +246,25 @@ export function GameScene({
             position={bossActor.position}
             startedAt={stomp.startedAt}
             durationMs={stomp.durationMs}
+            hitstopRef={shakeRef}
           />
         )}
-        {breath && <BreathEffect key={breath.id} state={breath} />}
+        {breath && <BreathEffect key={breath.id} state={breath} hitstopRef={shakeRef} />}
         {hits.map((hit) => (
-          <HitSpark key={hit.id} position={hit.position} receivedAt={hit.receivedAt} />
+          <HitSpark
+            key={hit.id}
+            position={hit.position}
+            receivedAt={hit.receivedAt}
+            hitstopRef={shakeRef}
+          />
         ))}
       </Canvas>
+      {/* 低血量 vignette 红屏 —— 用 CSS overlay 而非后处理，轻量 */}
+      <div
+        className="vignette-overlay"
+        style={{ opacity: vignetteAlpha }}
+        aria-hidden="true"
+      />
     </div>
   );
 }
@@ -282,11 +315,27 @@ function Building({ data }: { data: (typeof BUILDINGS)[number] }) {
         <boxGeometry args={[data.width, data.height, data.depth]} />
         <meshStandardMaterial color={color} roughness={0.82} />
       </mesh>
+      {/* 主体描边（卡通风格） */}
+      <lineSegments position={[0, data.height / 2, 0]}>
+        <edgesGeometry
+          args={[new THREE.BoxGeometry(data.width + 0.02, data.height + 0.02, data.depth + 0.02)]}
+        />
+        <lineBasicMaterial color="#2a2a2a" transparent opacity={0.85} />
+      </lineSegments>
       {/* 屋顶 */}
       <mesh castShadow position={[0, data.height + 0.25, 0]}>
         <boxGeometry args={[data.width + 0.6, 0.5, data.depth + 0.6]} />
         <meshStandardMaterial color={roofColor} roughness={0.85} />
       </mesh>
+      {/* 屋顶描边 */}
+      <lineSegments position={[0, data.height + 0.25, 0]}>
+        <edgesGeometry
+          args={[
+            new THREE.BoxGeometry(data.width + 0.62, 0.52, data.depth + 0.62),
+          ]}
+        />
+        <lineBasicMaterial color="#1a1a1a" transparent opacity={0.9} />
+      </lineSegments>
       {/* 窗户 */}
       {data.height >= 3 && windows}
     </group>
@@ -308,7 +357,7 @@ function CameraRig({
   look: LookRef;
   keys: Set<string>;
   isBoss: boolean;
-  shakeRef: React.MutableRefObject<{ intensity: number; time: number; lastHitCount: number }>;
+  shakeRef: HitstopRef;
 }) {
   const focus = useMemo(() => new THREE.Vector3(), []);
   const forward = useMemo(() => new THREE.Vector3(), []);
@@ -326,6 +375,8 @@ function CameraRig({
 
   useFrame(({ camera }, delta) => {
     if (!actor) return;
+    // hitstop：命中后短暂冻结，让命中"啪"一下有重量感
+    if (performance.now() < shakeRef.current.frozenUntil) return;
 
     // ---------- 本地输入预测：每帧推进 predicted ----------
     if (!hasInitialPos.current) {
@@ -393,7 +444,7 @@ function CameraRig({
 /* ShotTracer — 发光弹道 + 弹头                                                  */
 /* ========================================================================= */
 
-function ShotTracer({ from, to }: { from: Vec3; to: Vec3 }) {
+function ShotTracer({ from, to, hitstopRef }: { from: Vec3; to: Vec3; hitstopRef: HitstopRef }) {
   const refs = useRef<{
     main: THREE.Line | null;
     glow: THREE.Line | null;
@@ -411,6 +462,7 @@ function ShotTracer({ from, to }: { from: Vec3; to: Vec3 }) {
   );
 
   useFrame(() => {
+    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const t = (performance.now() - startTime.current) / 180;
     const fade = Math.max(0, 1 - t);
     if (refs.current.main) {
@@ -494,7 +546,15 @@ function ShotTracer({ from, to }: { from: Vec3; to: Vec3 }) {
 /* HitSpark — 命中时的粒子爆散                                                    */
 /* ========================================================================= */
 
-function HitSpark({ position, receivedAt }: { position: Vec3; receivedAt: number }) {
+function HitSpark({
+  position,
+  receivedAt,
+  hitstopRef,
+}: {
+  position: Vec3;
+  receivedAt: number;
+  hitstopRef: HitstopRef;
+}) {
   const particlesRef = useRef<THREE.Points | null>(null);
   const startTime = receivedAt;
   const particleCount = 16;
@@ -540,6 +600,7 @@ function HitSpark({ position, receivedAt }: { position: Vec3; receivedAt: number
 
   useFrame((_, delta) => {
     if (!particlesRef.current) return;
+    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const elapsed = (performance.now() - startTime) / 1000;
     if (elapsed > 0.4) {
       particlesRef.current.visible = false;
@@ -583,14 +644,17 @@ function StompWarning({
   position,
   startedAt,
   durationMs,
+  hitstopRef,
 }: {
   position: Vec3;
   startedAt: number;
   durationMs: number;
+  hitstopRef: HitstopRef;
 }) {
   const mesh = useRef<THREE.Mesh>(null);
 
   useFrame(() => {
+    if (performance.now() < hitstopRef.current.frozenUntil) return;
     if (!mesh.current) return;
     const progress = durationMs <= 0 ? 1 : (performance.now() - startedAt) / durationMs;
     const scale = 1.2 + Math.min(1, Math.max(0, progress)) * 6.8;
@@ -730,13 +794,20 @@ function PropMesh({ kind, position }: { kind: string; position: Vec3 }) {
 /* BreathEffect — Boss 喷射（保留）                                             */
 /* ========================================================================= */
 
-function BreathEffect({ state }: { state: BreathWarningState }) {
+function BreathEffect({
+  state,
+  hitstopRef,
+}: {
+  state: BreathWarningState;
+  hitstopRef: HitstopRef;
+}) {
   const ground = useRef<THREE.Mesh>(null);
   const beam = useRef<THREE.Mesh>(null);
   const yaw = Math.atan2(state.direction.x, state.direction.z);
   const width = 3.2;
 
   useFrame(() => {
+    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const elapsed = performance.now() - state.startedAt;
     const windup = Math.max(1, state.windupMs);
     const progress = Math.min(1, Math.max(0, elapsed / windup));
@@ -793,6 +864,7 @@ function ActorMesh({
   keys,
   isLocalBoss,
   snapHistory,
+  hitstopRef,
 }: {
   actor: ActorSnapshot;
   role: "boss" | "guard" | "spectator";
@@ -802,6 +874,7 @@ function ActorMesh({
   keys: Set<string>;
   isLocalBoss: boolean;
   snapHistory: React.MutableRefObject<SnapshotFrame[]>;
+  hitstopRef: HitstopRef;
 }) {
   const group = useRef<THREE.Group>(null);
 
@@ -820,6 +893,8 @@ function ActorMesh({
 
   useFrame((_, delta) => {
     if (!group.current) return;
+    // hitstop：冻结本地预测和远端插值，让整局"啪"一下停住
+    if (performance.now() < hitstopRef.current.frozenUntil) return;
     const dt = Math.min(delta, 0.05);
     const snap = snapHistory.current;
 
