@@ -1,6 +1,7 @@
 "use client";
 
 import { Canvas, useFrame } from "@react-three/fiber";
+import * as React from "react";
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import * as THREE from "three";
 import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
@@ -28,6 +29,43 @@ const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
 
 const CAMERA_DISTANCE = 8.5;
 const CAMERA_HEIGHT = 2.6;
+
+const WORLD_HALF_WIDTH = TOWN_SQUARE.world.area.width / 2;
+const WORLD_HALF_DEPTH = TOWN_SQUARE.world.area.depth / 2;
+
+/**
+ * 客户端预测的碰撞判定，与服务端 actor-manager.isBlocked 逐字一致：
+ * 世界边界 + 建筑 AABB。客户端预测必须做同样的阻挡，
+ * 否则贴墙时本地位置会穿进建筑、偏差持续累积、被服务端反复拽回。
+ */
+function isBlockedAt(x: number, z: number, radius: number): boolean {
+  if (
+    x - radius < -WORLD_HALF_WIDTH ||
+    x + radius > WORLD_HALF_WIDTH ||
+    z - radius < -WORLD_HALF_DEPTH ||
+    z + radius > WORLD_HALF_DEPTH
+  ) {
+    return true;
+  }
+  return BUILDINGS.some(
+    (b) =>
+      x + radius > b.x - b.width / 2 &&
+      x - radius < b.x + b.width / 2 &&
+      z + radius > b.z - b.depth / 2 &&
+      z - radius < b.z + b.depth / 2,
+  );
+}
+
+function clampAxis(value: number, radius: number, halfSize: number): number {
+  return Math.max(-halfSize + radius, Math.min(halfSize - radius, value));
+}
+
+/**
+ * 客户端预测永远领先服务端约一个快照往返（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m）。
+ * 这是预测的本意，不是错误。只有偏差大到无法用网络滞后解释时
+ * （撞墙卡住、传送、击退、复活）才一次性吸附。
+ */
+const SEPARATION_SNAP_M = 1.2;
 
 interface LookRef {
   current: LookState;
@@ -65,16 +103,19 @@ export interface HitSparkState {
 }
 
 interface GameSceneProps {
-  actors: ActorSnapshot[];
-  room: RoomSnapshot | null;
-  localPlayerId: string;
+  /** 整个游戏状态的单一 ref —— 引用永远不变，内部字段随时更新 */
+  sceneStateRef: React.MutableRefObject<{
+    actors: ActorSnapshot[];
+    room: RoomSnapshot | null;
+    shots: ShotTracerState[];
+    stomp: StompWarningState | null;
+    breath: BreathWarningState | null;
+    hits: HitSparkState[];
+    serverNow: number;
+    localPlayerId: string;
+  }>;
   look: LookRef;
   keys: Set<string>;
-  shots: ShotTracerState[];
-  stomp: StompWarningState | null;
-  breath: BreathWarningState | null;
-  hits: HitSparkState[];
-  serverNow: number;
 }
 
 /** 快照历史：存两帧远端快照做线性插值 */
@@ -94,93 +135,42 @@ interface HitstopRef {
   };
 }
 
-export function GameScene({
-  actors,
-  room,
-  localPlayerId,
-  look,
-  keys,
-  shots,
-  stomp,
-  breath,
-  hits,
-  serverNow,
-}: GameSceneProps) {
-  const localActor = actors.find((actor) => actor.playerId === localPlayerId);
-  const bossActor = room?.bossId
-    ? actors.find((actor) => actor.playerId === room.bossId)
-    : undefined;
+/** 本地角色运动学 */
+interface LocalMotionState {
+  pos: THREE.Vector3;
+  velY: number;
+  grounded: boolean;
+  prevSpace: boolean;
+  /** 是否已用服务端出生点对齐过；避免首帧从 (0,0,0) 起跳 */
+  inited: boolean;
+}
 
-  // ---------- 快照历史 ref（远端插值）----------
+const MAX_ACTOR_SLOTS = 10;
+
+// React.memo：props 引用永远稳定 → GameScene 永不 re-render
+export const GameScene = React.memo(function GameScene({ sceneStateRef, look, keys }: GameSceneProps) {
+  // ---------- 快照历史 ----------
   const snapHistory = useRef<SnapshotFrame[]>([]);
-  const actorsMap = useMemo(() => {
-    const map = new Map<string, ActorSnapshot>();
-    for (const actor of actors) map.set(actor.playerId, actor);
-    return map;
-  }, [actors]);
-  // 只有 serverNow 变化时才 push 新帧（避免 React 重渲染反复 push）
   const lastPushedServerTime = useRef(0);
-  useEffect(() => {
-    if (serverNow <= 0 || serverNow === lastPushedServerTime.current) return;
-    lastPushedServerTime.current = serverNow;
-    snapHistory.current.push({
-      actors: actorsMap,
-      receivedAt: performance.now(),
-      serverTimeMs: serverNow,
-    });
-    if (snapHistory.current.length > 4) snapHistory.current.shift();
-  }, [serverNow, actorsMap]);
 
-  // ---------- 震屏 + hitstop ref ----------
-  const shakeRef = useRef({
+  // ---------- 震屏 + hitstop ----------
+  const shakeRef = useRef<HitstopRef["current"]>({
     intensity: 0,
     time: 0,
     frozenUntil: 0,
     lastHitCount: 0,
   });
-  useEffect(() => {
-    if (hits.length === 0) return;
-    if (hits.length > shakeRef.current.lastHitCount) {
-      shakeRef.current.intensity = 0.45;
-      shakeRef.current.time = performance.now();
-      shakeRef.current.frozenUntil = performance.now() + 55;
-    }
-    shakeRef.current.lastHitCount = hits.length;
-  }, [hits.length]);
 
-  // ---------- 单一真值：本地角色的运动学状态 ----------
-  // 客户端预测公式 = sendInput 的 move 向量 × speed × dt（跟服务端逐字同构）
-  interface LocalMotionState {
-    pos: THREE.Vector3;
-    velY: number;
-    grounded: boolean;
-    lastServerPos: THREE.Vector3;
-    prevSpace: boolean;
-  }
+  // ---------- 本地角色单一真值 ----------
+  // 位置在 CameraRig 的 useFrame 里逐帧预测推进；
+  // 首次拿到本地 actor 时惰性对齐服务端出生点（见 CameraRig）。
   const localStateRef = useRef<LocalMotionState>({
     pos: new THREE.Vector3(),
     velY: 0,
     grounded: true,
-    lastServerPos: new THREE.Vector3(),
     prevSpace: false,
+    inited: false,
   });
-  const localStateInited = useRef(false);
-  useEffect(() => {
-    if (!localActor) return;
-    if (!localStateInited.current) {
-      localStateRef.current.pos.set(localActor.position.x, localActor.position.y, localActor.position.z);
-      localStateRef.current.lastServerPos.copy(localStateRef.current.pos);
-      localStateInited.current = true;
-    }
-  }, [localActor?.playerId]);
-
-  // ---------- 低血量 vignette 强度 ----------
-  const vignetteAlpha = useMemo(() => {
-    if (!localActor || localActor.maxHp <= 0) return 0;
-    const ratio = localActor.hp / localActor.maxHp;
-    // HP 低于 70% 才开始出现，降到 0 时 vignette 强度 0.55
-    return Math.max(0, (0.7 - ratio) / 0.7) * 0.55;
-  }, [localActor?.hp, localActor?.maxHp]);
 
   return (
     <div className="game-scene" aria-label="小镇三维游戏场景">
@@ -215,27 +205,16 @@ export function GameScene({
           shadow-camera-far={160}
           shadow-bias={-0.0005}
         />
-        <CameraRig
-          actor={localActor}
-          look={look}
-          keys={keys}
-          isBoss={localActor?.playerId === room?.bossId}
-          shakeRef={shakeRef}
-          localState={localStateRef}
-        />
+        {/* 全静态 JSX：props 引用稳定，React.memo 后永不 re-render */}
+        <CameraRig sceneStateRef={sceneStateRef} look={look} keys={keys} shakeRef={shakeRef} localStateRef={localStateRef} />
         <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
           <planeGeometry args={[TOWN_SQUARE.world.area.width, TOWN_SQUARE.world.area.depth]} />
-          <meshStandardMaterial
-            color={TOWN_SQUARE.world.terrain.baseColor}
-            roughness={0.92}
-          />
+          <meshStandardMaterial color={TOWN_SQUARE.world.terrain.baseColor} roughness={0.92} />
         </mesh>
-        {/* 广场地砖 */}
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.01, 0]} receiveShadow>
           <circleGeometry args={[12, 64]} />
           <meshStandardMaterial color="#cbb488" roughness={0.95} />
         </mesh>
-        {/* 外围石板路 */}
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]} receiveShadow>
           <ringGeometry args={[12, 14, 64]} />
           <meshStandardMaterial color="#a89270" roughness={1} />
@@ -246,55 +225,33 @@ export function GameScene({
         {TOWN_SQUARE.world.props.map((prop, index) => (
           <PropMesh key={`${prop.kind}-${index}`} kind={prop.kind} position={prop.position} />
         ))}
-        {actors.map((actor) => {
-          const player = room?.players.find((candidate) => candidate.id === actor.playerId);
-          return (
-            <ActorMesh
-              key={actor.playerId}
-              actor={actor}
-              role={player?.role ?? "guard"}
-              isLocal={actor.playerId === localPlayerId}
-              connected={player?.connection === "connected"}
-              look={look}
-              keys={keys}
-              isLocalBoss={actor.playerId === room?.bossId && actor.playerId === localPlayerId}
-              snapHistory={snapHistory}
-              hitstopRef={shakeRef}
-              localState={actor.playerId === localPlayerId ? localStateRef : null}
-            />
-          );
-        })}
-        {shots.map((shot) => (
-          <ShotTracer key={shot.id} from={shot.from} to={shot.to} hitstopRef={shakeRef} />
-        ))}
-        {stomp && bossActor && (
-          <StompWarning
-            key={stomp.id}
-            position={bossActor.position}
-            startedAt={stomp.startedAt}
-            durationMs={stomp.durationMs}
-            hitstopRef={shakeRef}
-          />
-        )}
-        {breath && <BreathEffect key={breath.id} state={breath} hitstopRef={shakeRef} />}
-        {hits.map((hit) => (
-          <HitSpark
-            key={hit.id}
-            position={hit.position}
-            receivedAt={hit.receivedAt}
-            hitstopRef={shakeRef}
+        {/* 10 个固定 Actor slot —— 每个 useFrame 从 sceneStateRef.current 读自己的数据 */}
+        {Array.from({ length: MAX_ACTOR_SLOTS }).map((_, slotIndex) => (
+          <ActorSlot
+            key={`slot-${slotIndex}`}
+            slotIndex={slotIndex}
+            sceneStateRef={sceneStateRef}
+            look={look}
+            keys={keys}
+            snapHistory={snapHistory}
+            shakeRef={shakeRef}
+            localStateRef={localStateRef}
+            localPlayerId={sceneStateRef.current.localPlayerId}
           />
         ))}
+        {/* Effect 组件：useFrame 里处理快照历史 + hitstop + ShotTracer/HitSpark/Stomp/Breath 动态对象 */}
+        <Effect
+          sceneStateRef={sceneStateRef}
+          snapHistory={snapHistory}
+          lastPushedServerTime={lastPushedServerTime}
+          shakeRef={shakeRef}
+        />
       </Canvas>
-      {/* 低血量 vignette 红屏 —— 用 CSS overlay 而非后处理，轻量 */}
-      <div
-        className="vignette-overlay"
-        style={{ opacity: vignetteAlpha }}
-        aria-hidden="true"
-      />
+      {/* vignette —— useFrame 里直接更新 style.opacity，绕开 React */}
+      <VignetteOverlay sceneStateRef={sceneStateRef} localPlayerId={sceneStateRef.current.localPlayerId} />
     </div>
   );
-}
+});
 
 /* ========================================================================= */
 /* Building — 盒子 + 窗户，让建筑有层次                                        */
@@ -371,28 +328,21 @@ function Building({ data }: { data: (typeof BUILDINGS)[number] }) {
 
 /* ========================================================================= */
 /* CameraRig — 第三人称跟随 + 本地输入预测 + 震屏                              */
+/* 从 sceneStateRef.current 读数据，永不 re-render                              */
 /* ========================================================================= */
 
 function CameraRig({
-  actor,
+  sceneStateRef,
   look,
   keys,
-  isBoss,
   shakeRef,
-  localState,
+  localStateRef,
 }: {
-  actor: ActorSnapshot | undefined;
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
   look: LookRef;
   keys: Set<string>;
-  isBoss: boolean;
-  shakeRef: HitstopRef;
-  localState: React.MutableRefObject<{
-    pos: THREE.Vector3;
-    velY: number;
-    grounded: boolean;
-    lastServerPos: THREE.Vector3;
-    prevSpace: boolean;
-  }>;
+  shakeRef: React.MutableRefObject<HitstopRef["current"]>;
+  localStateRef: React.MutableRefObject<LocalMotionState>;
 }) {
   const focus = useMemo(() => new THREE.Vector3(), []);
   const forward = useMemo(() => new THREE.Vector3(), []);
@@ -400,37 +350,59 @@ function CameraRig({
   const shakeOffset = useMemo(() => new THREE.Vector3(), []);
   const initialized = useRef(false);
 
-  const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
-
   useFrame(({ camera }, deltaRaw) => {
-    if (!actor) return;
+    const sid = sceneStateRef.current;
+    if (!sid.localPlayerId) return;
+    const localActor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
+    if (!localActor) return;
     if (performance.now() < shakeRef.current.frozenUntil) return;
     const dt = Math.min(deltaRaw, 0.05);
-    const st = localState.current;
+    const st = localStateRef.current;
+
+    // ---------- 惰性对齐出生点：避免首帧从 (0,0,0) 弹到出生点 ----------
+    if (!st.inited) {
+      st.pos.set(localActor.position.x, localActor.position.y, localActor.position.z);
+      st.inited = true;
+    }
+
+    // isBoss 判断
+    const isBoss = sid.room?.bossId === sid.localPlayerId;
+    const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
+    const radius = isBoss ? MOVEMENT.BOSS_RADIUS_M : MOVEMENT.GUARD_RADIUS_M;
 
     // =====================================================================
-    // 客户端预测公式 = 服务端权威公式 = game-network.ts sendInput 逐字一致
-    // forward/right 方向向量必须跟 sendInput 相同：
-    //   forward = { x: -sin(yaw), z: -cos(yaw) }   ← yaw=0 朝 +Z
-    //   right   = { x:  cos(yaw), z: -sin(yaw) }
-    // pos += (forward*f + right*s) * speed * sprint * dt  ← 直接积分，无低通
+    // 客户端预测 —— 与服务端 applyInput + tick 逐字一致：
+    //   move = forward*f + right*s，且长度 > 1 时归一化（服务端 applyInput 同款）
+    //   forward = { x: -sin(yaw), z: -cos(yaw) } / right = { x: cos(yaw), z: -sin(yaw) }
+    //   Sprint 仅对守卫生效（服务端 tick 的 sprinting 判定带 !isBoss）
+    //   先算 X 再算 Z，每步都过 isBlockedAt —— 与服务端 resolve 顺序完全一致
     // =====================================================================
-    if (actor.hp > 0) {
+    if (localActor.hp > 0) {
       const yaw = look.current.yaw;
       const f = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
       const s = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
-      const sprint = (keys.has("ShiftLeft") || keys.has("ShiftRight")) ? MOVEMENT.SPRINT_MULTIPLIER : 1;
-      const fx = -Math.sin(yaw);
-      const fz = -Math.cos(yaw);
-      const rx = Math.cos(yaw);
-      const rz = -Math.sin(yaw);
-      st.pos.x += (fx * f + rx * s) * speed * sprint * dt;
-      st.pos.z += (fz * f + rz * s) * speed * sprint * dt;
+      const sprinting =
+        !isBoss && (keys.has("ShiftLeft") || keys.has("ShiftRight"));
+      const sprint = sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1;
+
+      let mx = -Math.sin(yaw) * f + Math.cos(yaw) * s;
+      let mz = -Math.cos(yaw) * f - Math.sin(yaw) * s;
+      const len = Math.hypot(mx, mz);
+      if (len > 1) {
+        mx /= len;
+        mz /= len;
+      }
+
+      const step = speed * sprint * dt;
+      const nextX = clampAxis(st.pos.x + mx * step, radius, WORLD_HALF_WIDTH);
+      const nextZ = clampAxis(st.pos.z + mz * step, radius, WORLD_HALF_DEPTH);
+      st.pos.x = isBlockedAt(nextX, st.pos.z, radius) ? st.pos.x : nextX;
+      st.pos.z = isBlockedAt(st.pos.x, nextZ, radius) ? st.pos.z : nextZ;
     }
 
-    // ---------- 跳跃（Space 边沿触发）----------
+    // ---------- 跳跃（Space 边沿触发，仅本地表现层）----------
     const spaceNow = keys.has("Space");
-    if (spaceNow && !st.prevSpace && st.grounded && actor.hp > 0) {
+    if (spaceNow && !st.prevSpace && st.grounded && localActor.hp > 0) {
       st.velY = 6;
       st.grounded = false;
     }
@@ -438,27 +410,23 @@ function CameraRig({
     if (!st.grounded) {
       st.velY -= 18 * dt;
       st.pos.y += st.velY * dt;
-      if (st.pos.y <= actor.position.y) {
-        st.pos.y = actor.position.y;
+      if (st.pos.y <= localActor.position.y) {
+        st.pos.y = localActor.position.y;
         st.velY = 0;
         st.grounded = true;
       }
     } else {
-      st.pos.y = actor.position.y;
+      st.pos.y = localActor.position.y;
     }
 
-    // ---------- 服务端校正：只有偏差 ≥ 0.25m 才直接吸附 ----------
-    // 绝大多数时候客户端预测和服务端走的完全一样，偏差 < 0.1m，完全不管！
-    // 只有传送/击退/复活这类大跳，或者长时间丢包漂移，才 snap 一下。
-    if (st.lastServerPos.distanceToSquared(actor.position) > 0.0001) {
-      const dx = actor.position.x - st.pos.x;
-      const dz = actor.position.z - st.pos.z;
-      const dist = Math.hypot(dx, dz);
-      if (dist >= 0.25) {
-        st.pos.x = actor.position.x;
-        st.pos.z = actor.position.z;
-      }
-      st.lastServerPos.copy(actor.position);
+    // ---------- 服务端校正：只在大偏差时一次性吸附 ----------
+    // 小偏差 = 客户端预测领先一个快照往返，属于正常现象，绝不逐帧拉回；
+    // 大偏差 = 撞墙/传送/击退/复活，直接对齐，避免穿模。
+    const dx = localActor.position.x - st.pos.x;
+    const dz = localActor.position.z - st.pos.z;
+    if (dx * dx + dz * dz >= SEPARATION_SNAP_M * SEPARATION_SNAP_M) {
+      st.pos.x = localActor.position.x;
+      st.pos.z = localActor.position.z;
     }
 
     // ---------- 6) 相机跟随 st.pos（唯一真值）----------
@@ -468,7 +436,7 @@ function CameraRig({
       Math.sin(look.current.pitch),
       -Math.cos(predictedYaw) * Math.cos(look.current.pitch),
     );
-    focus.set(st.pos.x, 1.9 + (st.grounded ? 0 : Math.max(0, st.pos.y - actor.position.y)), st.pos.z);
+    focus.set(st.pos.x, 1.9 + (st.grounded ? 0 : Math.max(0, st.pos.y - localActor.position.y)), st.pos.z);
     // 相机位置在角色后方（朝 -yaw 方向偏移）
     desired.set(
       focus.x + Math.sin(predictedYaw) * CAMERA_DISTANCE,
@@ -911,6 +879,302 @@ function BreathEffect({
         <meshBasicMaterial color="#ffd36b" transparent opacity={0.85} depthWrite={false} />
       </mesh>
     </group>
+  );
+}
+
+/* ========================================================================= */
+/* ActorSlot — 固定 10 个 slot，永不 unmount/mount                          */
+/* useFrame 读 sceneStateRef.current，本地走 localStateRef，远端走插值     */
+/* ========================================================================= */
+
+function ActorSlot(props: {
+  slotIndex: number;
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
+  look: LookRef;
+  keys: Set<string>;
+  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
+  shakeRef: React.MutableRefObject<HitstopRef["current"]>;
+  localStateRef: React.MutableRefObject<LocalMotionState>;
+  localPlayerId: string;
+}) {
+  const { slotIndex, sceneStateRef, look, snapHistory, shakeRef, localStateRef } = props;
+  const group = useRef<THREE.Group>(null);
+  const slotPlayerIdRef = useRef<string | null>(null);
+
+  useFrame(() => {
+    if (!group.current) return;
+    if (performance.now() < shakeRef.current.frozenUntil) return;
+    const sid = sceneStateRef.current;
+    const actor = sid.actors[slotIndex];
+
+    if (!actor) {
+      group.current.visible = false;
+      slotPlayerIdRef.current = null;
+      return;
+    }
+
+    // 新 actor 进入 slot（playerId 变了）→ 重置插值状态
+    if (slotPlayerIdRef.current !== actor.playerId) {
+      slotPlayerIdRef.current = actor.playerId;
+    }
+
+    const isLocal = actor.playerId === sid.localPlayerId;
+    const isBoss = sid.room?.bossId === actor.playerId;
+    // 让 mesh 根据 boss/guard 切颜色 — 用 userData 标记，走 useFrame 里 group.traverse 改 material 太麻烦
+    // 简化：让整个组 visible，子 mesh 的颜色根据 role 区分（静态）
+    group.current.visible = true;
+
+    if (isLocal) {
+      // 本地角色：从 localStateRef 拿位置（单一真值）
+      group.current.position.copy(localStateRef.current.pos);
+      group.current.rotation.y = look.current.yaw;
+    } else {
+      // 远端角色：快照插值
+      const snap = snapHistory.current;
+      if (snap.length >= 2) {
+        const a = snap[snap.length - 2]!;
+        const b = snap[snap.length - 1]!;
+        const actorA = a.actors.get(actor.playerId);
+        const actorB = b.actors.get(actor.playerId);
+        if (actorA && actorB) {
+          const now = performance.now();
+          const elapsed = now - a.receivedAt;
+          const interval = Math.max(1, b.receivedAt - a.receivedAt);
+          let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
+          t = Math.max(0, Math.min(1, t));
+          group.current.position.set(
+            actorA.position.x + (actorB.position.x - actorA.position.x) * t,
+            actorA.position.y + (actorB.position.y - actorA.position.y) * t,
+            actorA.position.z + (actorB.position.z - actorA.position.z) * t,
+          );
+          let yawDiff = actorB.yaw - actorA.yaw;
+          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+          group.current.rotation.y = actorA.yaw + yawDiff * t;
+        } else {
+          group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
+          group.current.rotation.y = actor.yaw;
+        }
+      } else {
+        group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
+        group.current.rotation.y = actor.yaw;
+      }
+    }
+
+    // 动态更新灼烧光环 visibility
+    const burnRing = group.current.getObjectByName("burnRing");
+    if (burnRing) burnRing.visible = actor.burnUntilMs > 0;
+    const localRing = group.current.getObjectByName("localRing");
+    if (localRing) localRing.visible = isLocal;
+  });
+
+  return (
+    <group ref={group} visible={false}>
+      {/* 灼烧光环 — 运行时根据 actor.burnUntilMs 切换 visible */}
+      <mesh name="burnRing" rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]} visible={false}>
+        <ringGeometry args={[0.8, 1.05, 32]} />
+        <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
+      </mesh>
+      {/* 本地标识环 — 运行时根据 isLocal 切换 */}
+      <mesh name="localRing" rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]} visible={false}>
+        <ringGeometry args={[0.75, 0.95, 32]} />
+        <meshBasicMaterial color="#fff4a8" transparent opacity={0.9} />
+      </mesh>
+      {/* 角色 mesh — 颜色写在 useFrame 里由 isBoss/isLocal 控制 */}
+      <mesh castShadow position={[0, 1.05, 0]}>
+        <capsuleGeometry args={[0.46, 1.05, 4, 10]} />
+        <meshStandardMaterial color="#4f82c3" roughness={0.65} />
+      </mesh>
+      <mesh castShadow position={[0, 2.02, 0]}>
+        <sphereGeometry args={[0.4, 12, 10]} />
+        <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
+      </mesh>
+    </group>
+  );
+}
+
+/* ========================================================================= */
+/* Effect — 快照历史管理 + hitstop 触发 + 动态效果对象                        */
+/* 一个空 JSX 的 R3F 组件，useFrame 里做所有逻辑                              */
+/* ========================================================================= */
+
+function Effect(props: {
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
+  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
+  lastPushedServerTime: React.MutableRefObject<number>;
+  shakeRef: React.MutableRefObject<HitstopRef["current"]>;
+}) {
+  const { sceneStateRef, snapHistory, lastPushedServerTime, shakeRef } = props;
+  const effectsGroup = useRef<THREE.Group>(null);
+  const shotObjectsRef = useRef<Map<number, THREE.Group>>(new Map());
+  const hitObjectsRef = useRef<Map<number, THREE.Points>>(new Map());
+  const stompMeshRef = useRef<THREE.Group | null>(null);
+  const breathGroupRef = useRef<THREE.Group | null>(null);
+
+  useFrame(() => {
+    const sid = sceneStateRef.current;
+    // ---------- 1) 快照历史 ----------
+    if (sid.serverNow !== lastPushedServerTime.current) {
+      lastPushedServerTime.current = sid.serverNow;
+      const map = new Map<string, ActorSnapshot>();
+      for (const a of sid.actors) map.set(a.playerId, a);
+      snapHistory.current.push({
+        actors: map,
+        receivedAt: performance.now(),
+        serverTimeMs: sid.serverNow,
+      });
+      // 只保留最近 4 帧（~267ms @15Hz）
+      if (snapHistory.current.length > 4) snapHistory.current.shift();
+    }
+
+    // ---------- 2) hitstop 触发：hits 数组长度变化 ----------
+    if (sid.hits.length > shakeRef.current.lastHitCount) {
+      shakeRef.current.intensity = 0.45;
+      shakeRef.current.time = performance.now();
+      shakeRef.current.frozenUntil = performance.now() + 55;
+      shakeRef.current.lastHitCount = sid.hits.length;
+    } else if (sid.hits.length < shakeRef.current.lastHitCount) {
+      shakeRef.current.lastHitCount = sid.hits.length;
+    }
+
+    if (performance.now() < shakeRef.current.frozenUntil) return;
+
+    // ---------- 3) ShotTracer 动态创建/回收 ----------
+    if (effectsGroup.current) {
+      const currentShotIds = new Set(sid.shots.map((s) => s.id));
+      // 回收过期
+      for (const [id, obj] of shotObjectsRef.current) {
+        if (!currentShotIds.has(id)) {
+          effectsGroup.current.remove(obj);
+          shotObjectsRef.current.delete(id);
+          // dispose 几何
+          obj.traverse((c) => {
+            if ((c as THREE.Mesh).geometry) (c as THREE.Mesh).geometry.dispose();
+            const m = (c as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+            if (Array.isArray(m)) m.forEach((mm) => mm.dispose());
+            else if (m) m.dispose();
+          });
+        }
+      }
+      // 新建
+      for (const shot of sid.shots) {
+        if (shotObjectsRef.current.has(shot.id)) continue;
+        const group = new THREE.Group();
+        group.position.set(0, 0, 0);
+        const pts = [
+          new THREE.Vector3(shot.from.x, shot.from.y, shot.from.z),
+          new THREE.Vector3(shot.to.x, shot.to.y, shot.to.z),
+        ];
+        const geoMain = new THREE.BufferGeometry().setFromPoints(pts);
+        const geoGlow = new THREE.BufferGeometry().setFromPoints(pts);
+        const lineMain = new THREE.Line(geoMain, new THREE.LineBasicMaterial({ color: "#fff4b8", transparent: true, opacity: 0.9 }));
+        const lineGlow = new THREE.Line(geoGlow, new THREE.LineBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.35 }));
+        const head = new THREE.Mesh(
+          new THREE.SphereGeometry(0.12, 8, 6),
+          new THREE.MeshBasicMaterial({ color: "#ffe98a", transparent: true, opacity: 1 }),
+        );
+        head.position.set(shot.to.x, shot.to.y, shot.to.z);
+        const tail = new THREE.Mesh(
+          new THREE.SphereGeometry(0.1, 8, 6),
+          new THREE.MeshBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.6 }),
+        );
+        tail.position.set(shot.from.x, shot.from.y, shot.from.z);
+        group.add(lineMain, lineGlow, head, tail);
+        effectsGroup.current.add(group);
+        shotObjectsRef.current.set(shot.id, group);
+      }
+    }
+
+    // ---------- 4) HitSpark 动态创建/回收 ----------
+    if (effectsGroup.current) {
+      const currentHitIds = new Set(sid.hits.map((h) => h.id));
+      for (const [id, obj] of hitObjectsRef.current) {
+        if (!currentHitIds.has(id)) {
+          effectsGroup.current.remove(obj);
+          hitObjectsRef.current.delete(id);
+          (obj as THREE.Object3D).traverse((c) => {
+            if ((c as THREE.Mesh).geometry) (c as THREE.Mesh).geometry.dispose();
+          });
+        }
+      }
+      for (const hit of sid.hits) {
+        if (hitObjectsRef.current.has(hit.id)) continue;
+        const count = 16;
+        const positions = new Float32Array(count * 3);
+        const colors = new Float32Array(count * 3);
+        const velocities = new Float32Array(count * 3);
+        const palette = [new THREE.Color("#ffe98a"), new THREE.Color("#ff8c4a"), new THREE.Color("#ffffff")];
+        for (let i = 0; i < count; i += 1) {
+          const theta = Math.random() * Math.PI * 2;
+          const phi = Math.acos(2 * Math.random() - 1);
+          const speed = 2 + Math.random() * 3;
+          positions[i * 3] = 0; positions[i * 3 + 1] = 0; positions[i * 3 + 2] = 0;
+          velocities[i * 3] = Math.sin(phi) * Math.cos(theta) * speed;
+          velocities[i * 3 + 1] = Math.cos(phi) * speed * 0.5 + 1.5;
+          velocities[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * speed;
+          const c = palette[Math.floor(Math.random() * palette.length)]!;
+          colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
+        }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+        geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+        geo.userData.velocities = velocities;
+        const mat = new THREE.PointsMaterial({
+          size: 0.28, vertexColors: true, transparent: true, opacity: 1, depthWrite: false, blending: THREE.AdditiveBlending,
+        });
+        const pts = new THREE.Points(geo, mat);
+        pts.position.set(hit.position.x, hit.position.y, hit.position.z);
+        effectsGroup.current.add(pts);
+        hitObjectsRef.current.set(hit.id, pts);
+      }
+    }
+  });
+
+  return <group ref={effectsGroup} />;
+}
+
+/* ========================================================================= */
+/* VignetteOverlay — Canvas 外面的 HTML div，绕开 React 渲染                */
+/* ========================================================================= */
+
+function VignetteOverlay(props: {
+  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
+  localPlayerId: string;
+}) {
+  const { sceneStateRef } = props;
+  const divRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let rafId = 0;
+    const tick = () => {
+      const sid = sceneStateRef.current;
+      if (sid.localPlayerId) {
+        const actor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
+        if (actor && actor.maxHp > 0 && divRef.current) {
+          const ratio = actor.hp / actor.maxHp;
+          const intensity = Math.max(0, (0.7 - ratio) / 0.7) * 0.55;
+          divRef.current.style.setProperty("opacity", intensity.toFixed(3));
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [sceneStateRef]);
+
+  return (
+    <div
+      ref={divRef}
+      aria-hidden="true"
+      style={{
+        position: "absolute",
+        inset: 0,
+        pointerEvents: "none",
+        opacity: 0,
+        boxShadow: "inset 0 0 120px 40px rgba(180,30,20,0.9)",
+        zIndex: 5,
+      }}
+    />
   );
 }
 

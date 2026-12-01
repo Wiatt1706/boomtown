@@ -449,6 +449,14 @@ export class GameNetwork {
   };
 
   private isMovementKey(code: string): boolean {
-    return ["KeyW", "KeyA", "KeyS", "KeyD", "ShiftLeft", "ShiftRight"].includes(code);
+    return [
+      "KeyW",
+      "KeyA",
+      "KeyS",
+      "KeyD",
+      "Space",
+      "ShiftLeft",
+      "ShiftRight",
+    ].includes(code);
   }
 }

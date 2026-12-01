@@ -47,6 +47,20 @@ const INTERACT_REASON: Record<string, string> = {
 const TRACER_LIFETIME_MS = 180;
 const NOTICE_LIFETIME_MS = 2400;
 
+/** Canvas 只读的游戏状态快照 —— 单一 ref，永不触发 React re-render */
+interface SceneSnapshotRef {
+  actors: ActorSnapshot[];
+  room: RoomSnapshot | null;
+  shots: ShotTracerState[];
+  stomp: StompWarningState | null;
+  breath: BreathWarningState | null;
+  hits: HitSparkState[];
+  serverNow: number;
+  localPlayerId: string;
+  lastShotsCullAt: number;
+  lastHitsCullAt: number;
+}
+
 export default function Home() {
   const network = useRef<GameNetwork | null>(null);
   const look = useRef<LookState>({ yaw: 0, pitch: 0 });
@@ -56,6 +70,21 @@ export default function Home() {
   const breathId = useRef(0);
   const previousHp = useRef(0);
   const playerIdRef = useRef("");
+
+  // Canvas 驱动 ref —— 所有回调只更新这个 ref，不触发 Canvas re-render
+  const sceneStateRef = useRef<SceneSnapshotRef>({
+    actors: [],
+    room: null,
+    shots: [],
+    stomp: null,
+    breath: null,
+    hits: [],
+    serverNow: 0,
+    localPlayerId: "",
+    lastShotsCullAt: 0,
+    lastHitsCullAt: 0,
+  });
+
   const [playerId, setPlayerId] = useState("");
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [actors, setActors] = useState<ActorSnapshot[]>([]);
@@ -76,14 +105,42 @@ export default function Home() {
       {
         onIdentity: (id) => {
           playerIdRef.current = id;
+          sceneStateRef.current.localPlayerId = id;
           setPlayerId(id);
         },
         onWelcome: (event) => {
           playerIdRef.current = event.playerId;
+          sceneStateRef.current.localPlayerId = event.playerId;
+          sceneStateRef.current.room = event.room;
           setPlayerId(event.playerId);
           setRoom(event.room);
         },
         onSnapshot: (event) => {
+          // 关键：先更新 ref（Canvas useFrame 能立刻读到最新数据），再 setState（HUD 读）
+          sceneStateRef.current.actors = event.actors;
+          sceneStateRef.current.room = event.room;
+          sceneStateRef.current.serverNow = event.serverTimeMs;
+          // 过期清理：用一个时间间隔阈值，避免每帧都过滤
+          const nowMs = performance.now();
+          if (nowMs - sceneStateRef.current.lastShotsCullAt > 50) {
+            sceneStateRef.current.shots = sceneStateRef.current.shots.filter(
+              (s) => nowMs - s.receivedAt <= TRACER_LIFETIME_MS,
+            );
+            sceneStateRef.current.lastShotsCullAt = nowMs;
+          }
+          if (nowMs - sceneStateRef.current.lastHitsCullAt > 100) {
+            sceneStateRef.current.hits = sceneStateRef.current.hits.filter(
+              (h) => nowMs - h.receivedAt <= 500,
+            );
+            sceneStateRef.current.lastHitsCullAt = nowMs;
+          }
+          if (sceneStateRef.current.stomp && nowMs - sceneStateRef.current.stomp.startedAt > sceneStateRef.current.stomp.durationMs) {
+            sceneStateRef.current.stomp = null;
+          }
+          if (sceneStateRef.current.breath && nowMs - sceneStateRef.current.breath.startedAt > sceneStateRef.current.breath.windupMs + sceneStateRef.current.breath.effectMs + 80) {
+            sceneStateRef.current.breath = null;
+          }
+          // 以下 setState 只给 HUD 面板（Crosshair、HP、冷却、结算）用
           setRoom(event.room);
           setActors(event.actors);
           setServerNow(event.serverTimeMs);
@@ -109,8 +166,7 @@ export default function Home() {
               ? null
               : previous,
           );
-          // 清理过期命中粒子（0.5s）
-          const nowMs = performance.now();
+          // 清理过期命中粒子（0.5s）—— 复用上面已有的 nowMs
           setHits((previous) =>
             previous.length > 0 && previous.every((hit) => nowMs - hit.receivedAt > 500)
               ? previous.filter((hit) => nowMs - hit.receivedAt <= 500)
@@ -127,6 +183,18 @@ export default function Home() {
         },
         onShot: (event) => {
           const receivedAt = performance.now();
+          // Canvas ref（useFrame 立刻可见）
+          sceneStateRef.current.shots = [
+            ...sceneStateRef.current.shots.filter((s) => s.receivedAt >= receivedAt - TRACER_LIFETIME_MS),
+            { id: ++shotId.current, from: event.from, to: event.to, receivedAt },
+          ];
+          if (event.hitPlayerId) {
+            sceneStateRef.current.hits = [
+              ...sceneStateRef.current.hits,
+              { id: ++shotId.current, position: event.to, receivedAt },
+            ];
+          }
+          // setState 留给 HUD
           setShots((previous) => [
             ...previous.filter((shot) => shot.receivedAt >= receivedAt - TRACER_LIFETIME_MS),
             { id: ++shotId.current, from: event.from, to: event.to, receivedAt },
@@ -150,14 +218,16 @@ export default function Home() {
           }));
           const startedAt = performance.now();
           if (event.skill === "stomp") {
-            setStomp({
+            const s: StompWarningState = {
               id: ++stompId.current,
               startedAt,
               durationMs: Math.max(0, event.windupEndsAtMs - event.startedAtMs),
-            });
+            };
+            sceneStateRef.current.stomp = s;
+            setStomp(s);
             gameAudio.stomp();
           } else if (event.skill === "breath") {
-            setBreath({
+            const b: BreathWarningState = {
               id: ++breathId.current,
               origin: event.origin,
               direction: event.aim,
@@ -165,7 +235,9 @@ export default function Home() {
               windupMs: Math.max(0, event.windupEndsAtMs - event.startedAtMs),
               effectMs: Math.max(0, event.effectEndsAtMs - event.windupEndsAtMs),
               range: event.range ?? 45,
-            });
+            };
+            sceneStateRef.current.breath = b;
+            setBreath(b);
             gameAudio.breath();
           }
         },
@@ -251,16 +323,9 @@ export default function Home() {
   return (
     <main className="game-shell">
       <GameScene
-        actors={actors}
-        room={room}
-        localPlayerId={playerId}
+        sceneStateRef={sceneStateRef}
         look={look}
         keys={network.current?.keys ?? new Set<string>()}
-        shots={shots}
-        stomp={stomp}
-        breath={breath}
-        hits={hits}
-        serverNow={serverNow}
       />
 
       {!isBoss && <div className={`crosshair ${hitMarker ? "hit" : ""}`} aria-hidden="true" />}
