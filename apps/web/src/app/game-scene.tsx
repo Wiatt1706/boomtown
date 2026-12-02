@@ -11,9 +11,17 @@ import { SSAOPass } from "three/examples/jsm/postprocessing/SSAOPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
 import { MOVEMENT, PROTOCOL } from "@boomtown/shared";
-import { TOWN_SQUARE, WORLD_SOLIDS } from "@boomtown/world";
+import { TOWN_SQUARE, WORLD_SOLIDS, buildBuildingWalls, findStandableTopY, getBuildingBounds } from "@boomtown/world";
+import type {
+  BuildingBounds,
+  BuildingIR,
+  BuildingOpening,
+  BuildingPalette,
+  BuildingWallSide,
+} from "@boomtown/world";
 import type { LookState } from "./game-network";
 import { gameAudio } from "./audio";
+import { usePropModel, useStaticModel } from "./assets";
 import {
   QUALITY_LABELS,
   QUALITY_PRESETS,
@@ -26,33 +34,19 @@ import {
 } from "./settings";
 import { weaponVisual } from "./weapons";
 import {
+  awningTexture,
   cloudTexture,
   createRng,
+  createTerrainMaterial,
+  grainTexture,
   plazaTexture,
-  roofTexture,
   scatterPoints,
-  terrainTexture,
-  wallTexture,
+  signTexture,
+  decalTexture,
   woodTexture,
 } from "./procedural";
 
-const BUILDINGS = TOWN_SQUARE.world.buildings.map((building) => {
-  const xs = building.footprint.points.map(([x]) => x);
-  const zs = building.footprint.points.map(([, z]) => z);
-  const minX = Math.min(...xs);
-  const maxX = Math.max(...xs);
-  const minZ = Math.min(...zs);
-  const maxZ = Math.max(...zs);
-  return {
-    id: building.id,
-    x: (minX + maxX) / 2,
-    z: (minZ + maxZ) / 2,
-    width: maxX - minX,
-    depth: maxZ - minZ,
-    height: building.levels * building.floorHeight,
-    style: building.style,
-  };
-});
+const BUILDINGS = TOWN_SQUARE.world.buildings;
 
 /** 眼位高度：与服务端 COMBAT.GUARD_EYE_HEIGHT_M 对齐，准心与弹道同源。 */
 const EYE_HEIGHT = 1.55;
@@ -87,11 +81,7 @@ const WORLD_HALF_WIDTH = TOWN_SQUARE.world.area.width / 2;
 const WORLD_HALF_DEPTH = TOWN_SQUARE.world.area.depth / 2;
 
 /* ---------- 程序化贴图：模块级生成一次，全场景共享 ---------- */
-const TERRAIN_TEX = (() => {
-  const texture = terrainTexture();
-  texture?.repeat.set(16, 16);
-  return texture;
-})();
+const TERRAIN_MATERIAL = createTerrainMaterial();
 const PLAZA_TEX = (() => {
   const texture = plazaTexture();
   texture?.repeat.set(4, 4);
@@ -99,13 +89,19 @@ const PLAZA_TEX = (() => {
 })();
 const WOOD_TEX = woodTexture();
 const CLOUD_TEX = cloudTexture();
+/** 墙面/屋顶颗粒：与调色板颜色相乘，弱化纯色块感 */
+const GRAIN_TEX = (() => {
+  const texture = grainTexture();
+  texture?.repeat.set(2, 2);
+  return texture;
+})();
 
 /**
  * 客户端预测的碰撞判定，与服务端 actor-manager.isBlocked 逐字一致：
  * 世界边界 + 建筑 AABB。客户端预测必须做同样的阻挡，
  * 否则贴墙时本地位置会穿进建筑、偏差持续累积、被服务端反复拽回。
  */
-function isBlockedAt(x: number, z: number, radius: number): boolean {
+function isBlockedAt(x: number, z: number, radius: number, baseY = 0): boolean {
   if (
     x - radius < -WORLD_HALF_WIDTH ||
     x + radius > WORLD_HALF_WIDTH ||
@@ -116,6 +112,7 @@ function isBlockedAt(x: number, z: number, radius: number): boolean {
   }
   return WORLD_SOLIDS.some(
     (b) =>
+      b.height > baseY + MOVEMENT.STAND_TOLERANCE_M &&
       x + radius > b.minX &&
       x - radius < b.maxX &&
       z + radius > b.minZ &&
@@ -131,9 +128,13 @@ function clampAxis(value: number, radius: number, halfSize: number): number {
  * 客户端预测与服务端速度、碰撞完全一致。正常移动时两者偏差恒定在
  * 「一个快照往返」的量级（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m），这是预测的本意。
  * 只有撞墙卡死 / 传送 / 击退 / 复活这种大偏差才一次性对齐，避免穿模。
- * 小偏差通过 stop-state correction 在停止时平滑落定。
+ * 小偏差等停止输入被服务端 ack 后再校正，避免停步瞬间被拉回。
  */
 const SEPARATION_SNAP_M = 3.0;
+/** 停止输入被 ack 后仍超过该偏差才落定；正常情况下残差 < 0.2m，不触发 */
+const STOP_CORRECTION_DEADZONE_M = 0.5;
+/** 等不到 ack 的兜底时间（断线/重连/被控制时仍保留校正能力） */
+const STOP_ACK_TIMEOUT_MS = 800;
 
 interface LookRef {
   current: LookState;
@@ -151,6 +152,10 @@ export interface ShotTracerState {
   impact?: boolean;
   /** 是否为本地玩家开火：本地弹道从枪口出发，避免看起来从脸部射出 */
   local?: boolean;
+  /** 命中表面的法线（世界坐标，单位向量）。服务端只在 impact 时返回。 */
+  hitNormal?: Vec3;
+  /** 命中表面材质（用于弹孔贴花样式）。服务端只在 impact 时返回。 */
+  hitSurface?: "concrete" | "wood" | "metal" | "grass" | "fabric" | "plastic" | "stone";
 }
 
 export interface StompWarningState {
@@ -198,6 +203,8 @@ interface GameSceneProps {
   }>;
   look: LookRef;
   keys: Set<string>;
+  /** 最近一条带移动的输入序号；用于等待服务端确认停止输入后再校正 */
+  inputTrack: React.MutableRefObject<{ lastMoveSequence: number }>;
   /** 场景首帧渲染完成后回调（驱动加载动画） */
   onSceneReady?: () => void;
   /** 场景初始化失败（WebGL 不可用等），用于立即结束加载动画 */
@@ -233,6 +240,12 @@ interface LocalMotionState {
   snapStartAt: number;
   snapFrom: THREE.Vector3;
   snapTarget: THREE.Vector3;
+  /** 等待服务端确认的停止输入序号（0 表示没有待确认的停止） */
+  stopAckSequence: number;
+  /** 开始等待 ack 的时间，用于断线/重连时的超时兜底 */
+  stopAckSince: number;
+  /** 起跳时的 Y 坐标，记录"我从哪块地面/顶面起跳" */
+  jumpBaseY: number;
 }
 
 const MAX_ACTOR_SLOTS = 10;
@@ -295,6 +308,7 @@ export const GameScene = React.memo(function GameScene({
   sceneStateRef,
   look,
   keys,
+  inputTrack,
   onSceneReady,
   onSceneError,
 }: GameSceneProps) {
@@ -350,6 +364,9 @@ export const GameScene = React.memo(function GameScene({
     snapStartAt: 0,
     snapFrom: new THREE.Vector3(),
     snapTarget: new THREE.Vector3(),
+    stopAckSequence: 0,
+    stopAckSince: 0,
+    jumpBaseY: 0,
   });
 
   return (
@@ -362,6 +379,7 @@ export const GameScene = React.memo(function GameScene({
         onCreated={({ camera, gl }) => {
           camera.lookAt(0, 0, 0);
           gl.toneMapping = THREE.ACESFilmicToneMapping;
+          gl.toneMappingExposure = 0.92;
           gl.outputColorSpace = THREE.SRGBColorSpace;
           gl.shadowMap.enabled = preset.shadows;
           gl.shadowMap.type = THREE.PCFShadowMap;
@@ -383,15 +401,11 @@ export const GameScene = React.memo(function GameScene({
         {statsEnabled && <StatsOverlay tier={tier} auto={auto} />}
         <Atmosphere shadows={preset.shadows} />
         {/* 全静态 JSX：props 引用稳定，React.memo 后永不 re-render */}
-        <CameraRig sceneStateRef={sceneStateRef} look={look} keys={keys} shakeRef={shakeRef} localStateRef={localStateRef} />
+        <CameraRig sceneStateRef={sceneStateRef} look={look} keys={keys} inputTrack={inputTrack} shakeRef={shakeRef} localStateRef={localStateRef} />
         <FirstPersonWeapon sceneStateRef={sceneStateRef} look={look} keys={keys} />
-        <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]}>
-          <planeGeometry args={[TOWN_SQUARE.world.area.width, TOWN_SQUARE.world.area.depth]} />
-          <meshStandardMaterial
-            map={TERRAIN_TEX ?? undefined}
-            color={TERRAIN_TEX ? "#ffffff" : TOWN_SQUARE.world.terrain.baseColor}
-            roughness={0.92}
-          />
+        <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.03, 0]} material={TERRAIN_MATERIAL}>
+          {/* 视觉地面比可玩区域大三倍，避免俯瞰时看到地图硬边界；碰撞仍由 WORLD_SOLIDS 与边界钳制负责 */}
+          <planeGeometry args={[TOWN_SQUARE.world.area.width * 6, TOWN_SQUARE.world.area.depth * 6]} />
         </mesh>
         <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.01, 0]} receiveShadow>
           <circleGeometry args={[12, 64]} />
@@ -413,7 +427,13 @@ export const GameScene = React.memo(function GameScene({
           <Building key={building.id} data={building} />
         ))}
         {TOWN_SQUARE.world.props.map((prop, index) => (
-          <PropMesh key={`${prop.kind}-${index}`} kind={prop.kind} position={prop.position} />
+          <PropMesh
+            key={`${prop.kind}-${index}`}
+            kind={prop.kind}
+            position={prop.position}
+            scale={prop.scale ?? 1}
+            yaw={prop.yaw ?? 0}
+          />
         ))}
         <Decorations />
         <SceneReady onReady={onSceneReady} />
@@ -462,189 +482,627 @@ export const GameScene = React.memo(function GameScene({
 /* Building — 盒子 + 窗户，让建筑有层次                                        */
 /* ========================================================================= */
 
-function Building({ data }: { data: (typeof BUILDINGS)[number] }) {
-  const color = data.style === "shop" ? "#e8a17d" : "#8fb6b1";
-  const roofColor = data.style === "shop" ? "#c46e50" : "#5d7f7a";
-  const windowColor = "#f7ecc9";
+/**
+ * 建筑渲染：与碰撞完全同源（同一个 buildBuildingWalls），
+ * 所以「看到的门洞 = 能走进去的门洞 = 子弹能穿过去的门洞」。
+ */
+/** 雨棚配色：帆布色 + 白条，按建筑 id 稳定选一套 */
+const AWNING_PALETTES = [
+  ["#bf5343", "#f7efdf"],
+  ["#3a7a60", "#f3eddd"],
+  ["#3a6390", "#f2ebdb"],
+  ["#bf8438", "#f8f1e3"],
+] as const;
 
-  // 共用同一张 Canvas 底图，按建筑尺寸克隆出重复平铺参数
-  const wall = useMemo(() => {
-    const base = wallTexture(data.style);
-    if (!base) return null;
-    const texture = base.clone();
-    texture.needsUpdate = true;
-    texture.wrapS = THREE.RepeatWrapping;
-    texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(Math.max(1, data.width / 4), Math.max(1, data.height / 3));
-    return texture;
-  }, [data.style, data.width, data.height]);
+function awningPair(seed: string): readonly [string, string] {
+  let hash = 0;
+  for (let index = 0; index < seed.length; index += 1) {
+    hash = (hash * 31 + seed.charCodeAt(index)) >>> 0;
+  }
+  return AWNING_PALETTES[hash % AWNING_PALETTES.length]!;
+}
 
-  const roof = useMemo(() => {
-    const base = roofTexture(data.style);
-    if (!base) return null;
-    const texture = base.clone();
-    texture.needsUpdate = true;
-    texture.wrapS = THREE.RepeatWrapping;
-    texture.wrapT = THREE.RepeatWrapping;
-    texture.repeat.set(Math.max(1, data.width / 3), Math.max(1, data.depth / 3));
-    return texture;
-  }, [data.style, data.width, data.depth]);
+function Building({ data }: { data: BuildingIR }) {
+  const bounds = useMemo(() => getBuildingBounds(data), [data]);
+  const walls = useMemo(() => buildBuildingWalls(data), [data]);
+  const palette = data.palette ?? FALLBACK_PALETTE;
+  const wallTop = data.levels * data.floorHeight;
+  const openings = data.openings ?? [];
+  const door = openings.find((opening) => opening.kind === "door");
+  const windows = openings.filter((opening) => opening.kind === "window");
+  const features = data.features ?? {};
+  const roof = data.roof ?? { type: "flat" as const };
+  const overhang = roof.overhang ?? 0.35;
+  const doorBottom = door?.bottom ?? 0;
+  const doorHeight = door?.height ?? 2.3;
+  const sign = features.sign ? signTexture(features.sign, palette.trim, "#4a3625") : null;
+  const awningStripe = features.awning
+    ? awningTexture(...awningPair(data.id))
+    : null;
+  /** 建筑组挂在自己的中心，组内一律用「以中心为原点」的局部坐标。 */
+  const centerX = (bounds.minX + bounds.maxX) / 2;
+  const centerZ = (bounds.minZ + bounds.maxZ) / 2;
 
-  useEffect(() => {
-    return () => {
-      wall?.dispose();
-      roof?.dispose();
-    };
-  }, [wall, roof]);
+  /** 实心装饰建筑：Polyfork 模型是唯一视觉，没有室内/门窗/程序化屋顶。 */
+  const solidModel = useStaticModel(data.solid ? data.model ?? "" : "");
 
-  const windows: ReactNode[] = [];
-  // 正面窗户（x+ 面，沿 z 方向均匀分布）
-  const winCount = Math.max(2, Math.floor(data.width / 2.2));
-  for (let i = 0; i < winCount; i += 1) {
-    const wx = -data.width / 2 + 1.1 + (i * (data.width - 2.2)) / Math.max(1, winCount - 1);
-    // 上两层每层一个窗
-    for (let level = 1; level < Math.max(1, data.height / 3); level += 1) {
-      windows.push(
-        <mesh
-          key={`fx-${i}-${level}`}
-          position={[wx, level * 3 - 1.2, data.depth / 2 + 0.02]}
-          rotation={[0, 0, 0]}
-        >
-          <planeGeometry args={[0.9, 1.2]} />
-          <meshStandardMaterial color={windowColor} emissive="#c9b86b" emissiveIntensity={0.25} />
-        </mesh>,
-      );
-      windows.push(
-        <mesh
-          key={`bx-${i}-${level}`}
-          position={[wx, level * 3 - 1.2, -data.depth / 2 - 0.02]}
-          rotation={[0, Math.PI, 0]}
-        >
-          <planeGeometry args={[0.9, 1.2]} />
-          <meshStandardMaterial color={windowColor} emissive="#c9b86b" emissiveIntensity={0.15} />
-        </mesh>,
-      );
-    }
+  if (data.solid) {
+    return (
+      <group position={[centerX, 0, centerZ]}>
+        {solidModel ? (
+          <primitive object={solidModel.clone()} scale={data.modelScale ?? 1} />
+        ) : (
+          // 模型未加载完成时的占位实体，尺寸与碰撞盒一致
+          <mesh castShadow receiveShadow position={[0, wallTop / 2, 0]}>
+            <boxGeometry args={[bounds.width, wallTop, bounds.depth]} />
+            <meshStandardMaterial color={palette.wall} roughness={0.88} />
+          </mesh>
+        )}
+      </group>
+    );
   }
 
   return (
-    <group position={[data.x, 0, data.z]}>
-      {/* 主体 */}
-      <mesh castShadow receiveShadow position={[0, data.height / 2, 0]}>
-        <boxGeometry args={[data.width, data.height, data.depth]} />
-        <meshStandardMaterial
-          map={wall ?? undefined}
-          color={wall ? "#ffffff" : color}
-          roughness={0.82}
-        />
-      </mesh>
-      {/* 主体描边（卡通风格） */}
-      <lineSegments position={[0, data.height / 2, 0]}>
-        <edgesGeometry
-          args={[new THREE.BoxGeometry(data.width + 0.02, data.height + 0.02, data.depth + 0.02)]}
-        />
-        <lineBasicMaterial color="#2a2a2a" transparent opacity={0.85} />
-      </lineSegments>
-      {/* 屋顶 */}
-      <mesh castShadow position={[0, data.height + 0.25, 0]}>
-        <boxGeometry args={[data.width + 0.6, 0.5, data.depth + 0.6]} />
-        <meshStandardMaterial
-          map={roof ?? undefined}
-          color={roof ? "#ffffff" : roofColor}
-          roughness={0.85}
-        />
-      </mesh>
-      {/* 屋顶描边 */}
-      <lineSegments position={[0, data.height + 0.25, 0]}>
-        <edgesGeometry
-          args={[
-            new THREE.BoxGeometry(data.width + 0.62, 0.52, data.depth + 0.62),
-          ]}
-        />
-        <lineBasicMaterial color="#1a1a1a" transparent opacity={0.9} />
-      </lineSegments>
-      {/* 基座：把盒子建筑压在地面上，避免“悬浮感” */}
-      <mesh receiveShadow position={[0, 0.18, 0]}>
-        <boxGeometry args={[data.width + 0.4, 0.36, data.depth + 0.4]} />
-        <meshStandardMaterial
-          color={data.style === "shop" ? "#b98a62" : "#728c87"}
-          roughness={0.95}
-        />
-      </mesh>
-
-      {/* 正面门与门框 */}
-      <mesh position={[0, 1.15, data.depth / 2 + 0.03]}>
-        <boxGeometry args={[1.05, 2.25, 0.08]} />
-        <meshStandardMaterial color="#5c4030" roughness={0.85} />
-      </mesh>
-      <mesh position={[-0.62, 1.2, data.depth / 2 + 0.06]}>
-        <boxGeometry args={[0.12, 2.5, 0.1]} />
-        <meshStandardMaterial color="#e8dcc2" roughness={0.8} />
-      </mesh>
-      <mesh position={[0.62, 1.2, data.depth / 2 + 0.06]}>
-        <boxGeometry args={[0.12, 2.5, 0.1]} />
-        <meshStandardMaterial color="#e8dcc2" roughness={0.8} />
-      </mesh>
-      <mesh position={[0, 2.5, data.depth / 2 + 0.06]}>
-        <boxGeometry args={[1.36, 0.12, 0.1]} />
-        <meshStandardMaterial color="#e8dcc2" roughness={0.8} />
-      </mesh>
-
-      {/* 店面雨棚 + 招牌；住宅只留小门廊 */}
-      {data.style === "shop" ? (
+    <group position={[centerX, 0, centerZ]}>
+      {/* 室内地板 + 地毯：让「能进门」这件事在视觉上也成立 */}
+      {features.interior !== false && (
         <>
-          <mesh castShadow position={[0, 2.85, data.depth / 2 + 0.55]} rotation={[0.16, 0, 0]}>
-            <boxGeometry args={[2.8, 0.1, 1.15]} />
-            <meshStandardMaterial color="#d96a4a" roughness={0.75} />
+          <mesh
+            receiveShadow
+            rotation={[-Math.PI / 2, 0, 0]}
+            position={[0, 0.04, 0]}
+            scale={[bounds.width - 0.7, bounds.depth - 0.7, 1]}
+          >
+            <planeGeometry args={[1, 1]} />
+            <meshStandardMaterial color="#b98b5e" roughness={0.9} />
           </mesh>
-          <mesh castShadow position={[-1.25, 1.55, data.depth / 2 + 0.95]}>
-            <cylinderGeometry args={[0.05, 0.05, 2.6, 8]} />
-            <meshStandardMaterial color="#6b4a34" roughness={0.85} />
+          <mesh
+            receiveShadow
+            rotation={[-Math.PI / 2, 0, 0]}
+            position={[0, 0.06, 0]}
+            scale={[bounds.width * 0.42, bounds.depth * 0.32, 1]}
+          >
+            <planeGeometry args={[1, 1]} />
+            <meshStandardMaterial color={palette.roof} roughness={1} />
           </mesh>
-          <mesh castShadow position={[1.25, 1.55, data.depth / 2 + 0.95]}>
-            <cylinderGeometry args={[0.05, 0.05, 2.6, 8]} />
-            <meshStandardMaterial color="#6b4a34" roughness={0.85} />
+          {/* 吸顶灯：自发光灯罩，商铺再加一盏暖光 */}
+          <mesh position={[0, wallTop - 0.28, 0]}>
+            <cylinderGeometry args={[0.34, 0.24, 0.14, 12]} />
+            <meshStandardMaterial color="#fff3d0" emissive="#ffcf88" emissiveIntensity={0.9} />
           </mesh>
-          <mesh position={[0, 3.2, data.depth / 2 + 0.08]}>
-            <boxGeometry args={[1.7, 0.42, 0.08]} />
-            <meshStandardMaterial
-              color="#ffe9c2"
-              emissive="#ffd89a"
-              emissiveIntensity={0.35}
-              roughness={0.7}
+          {/* 可进入的建筑补一盏暖光，保证室内不是纯黑 */}
+          {features.interior && (
+            <pointLight
+              position={[0, wallTop - 0.9, 0]}
+              intensity={data.style === "shop" ? 6 : 4}
+              distance={Math.max(bounds.width, bounds.depth) * 0.9}
+              decay={1.7}
+              color="#ffd6a0"
             />
-          </mesh>
+          )}
         </>
-      ) : (
-        <mesh castShadow position={[0, 2.62, data.depth / 2 + 0.42]}>
-          <boxGeometry args={[1.7, 0.12, 0.8]} />
-          <meshStandardMaterial color="#c9b18d" roughness={0.85} />
-        </mesh>
       )}
 
-      {/* 屋顶女儿墙 + 烟囱/空调，让轮廓不只一块平板 */}
-      <mesh castShadow position={[0, data.height + 0.62, data.depth / 2 - 0.08]}>
-        <boxGeometry args={[data.width + 0.35, 0.22, 0.18]} />
-        <meshStandardMaterial color={roofColor} roughness={0.85} />
+      {/* 墙体：门洞两侧墙段 + 门楣，与 WORLD_SOLIDS/WORLD_COLLIDABLES 同源 */}
+      {walls.map((wall, index) => (
+        <mesh
+          key={`wall-${index}`}
+          castShadow
+          receiveShadow
+          position={[
+            (wall.minX + wall.maxX) / 2 - centerX,
+            (wall.bottomY + wall.topY) / 2,
+            (wall.minZ + wall.maxZ) / 2 - centerZ,
+          ]}
+        >
+          <boxGeometry
+            args={[wall.maxX - wall.minX, wall.topY - wall.bottomY, wall.maxZ - wall.minZ]}
+          />
+          <meshStandardMaterial map={GRAIN_TEX ?? undefined} color={palette.wall} roughness={0.88} />
+        </mesh>
+      ))}
+
+      {/* 门前石径：从门口向环城土路延伸，把每栋房子和街道连起来 */}
+      {door && (
+        <group
+          position={[openingCenterX(bounds, door.side, door.offset), 0, openingCenterZ(bounds, door.side, door.offset)]}
+          rotation={[0, openingRotation(door.side), 0]}
+        >
+          <mesh receiveShadow rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.02, 3.4]}>
+            <planeGeometry args={[1.9, 6.8]} />
+            <meshStandardMaterial color="#b3a184" roughness={1} />
+          </mesh>
+        </group>
+      )}
+
+      {/* 层间线脚：按楼层给外墙加一道浅色装饰带 */}
+      {Array.from({ length: Math.max(0, data.levels - 1) }).map((_, level) => {
+        const y = (level + 1) * data.floorHeight - 0.08;
+        return (
+          <group key={`band-${level}`}>
+            <mesh castShadow position={[0, y, bounds.depth / 2 + 0.03]}>
+              <boxGeometry args={[bounds.width + 0.12, 0.14, 0.1]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+            <mesh castShadow position={[0, y, -bounds.depth / 2 - 0.03]}>
+              <boxGeometry args={[bounds.width + 0.12, 0.14, 0.1]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+            <mesh castShadow position={[bounds.width / 2 + 0.03, y, 0]}>
+              <boxGeometry args={[0.1, 0.14, bounds.depth + 0.12]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+            <mesh castShadow position={[-bounds.width / 2 - 0.03, y, 0]}>
+              <boxGeometry args={[0.1, 0.14, bounds.depth + 0.12]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+          </group>
+        );
+      })}
+
+      {/* 门窗：窗框 + 玻璃 + 百叶；门板 + 门框 + 门垫 + 壁灯 */}
+      {openings.map((opening) => (
+        <WallOpening
+          key={opening.id}
+          bounds={bounds}
+          opening={opening}
+          palette={palette}
+          residential={data.style === "residential"}
+        />
+      ))}
+
+      {/* 店招 + 雨棚 */}
+      {features.awning && door && (
+        <group
+          position={[
+            openingCenterX(bounds, door.side, door.offset),
+            doorBottom + doorHeight + 0.5,
+            openingCenterZ(bounds, door.side, door.offset),
+          ]}
+          rotation={[0, openingRotation(door.side), 0]}
+        >
+          <mesh castShadow position={[0, 0, 0.72]} rotation={[0.26, 0, 0]}>
+            <boxGeometry args={[Math.min(bounds.width * 0.7, 3.6), 0.08, 1.5]} />
+            <meshStandardMaterial
+              map={awningStripe ?? undefined}
+              color={awningStripe ? "#ffffff" : palette.trim}
+              roughness={0.85}
+            />
+          </mesh>
+          <mesh castShadow position={[-Math.min(bounds.width * 0.7, 3.6) / 2, -1.3, 1.34]}>
+            <cylinderGeometry args={[0.045, 0.045, 2.6, 8]} />
+            <meshStandardMaterial color="#7a6a55" roughness={0.6} metalness={0.3} />
+          </mesh>
+          <mesh castShadow position={[Math.min(bounds.width * 0.7, 3.6) / 2, -1.3, 1.34]}>
+            <cylinderGeometry args={[0.045, 0.045, 2.6, 8]} />
+            <meshStandardMaterial color="#7a6a55" roughness={0.6} metalness={0.3} />
+          </mesh>
+          {sign && (
+            <mesh position={[0, 0.42, 0.06]}>
+              <boxGeometry args={[Math.min(bounds.width * 0.62, 2.6), 0.62, 0.08]} />
+              <meshStandardMaterial
+                map={sign}
+                emissive="#ffd9a0"
+                emissiveIntensity={0.32}
+                roughness={0.7}
+              />
+            </mesh>
+          )}
+        </group>
+      )}
+
+      {/* 阳台：住宅二层外挑，带栏杆与花箱 */}
+      {features.balcony && door && (
+        <group
+          position={[
+            openingCenterX(bounds, door.side, door.offset),
+            data.floorHeight,
+            openingCenterZ(bounds, door.side, door.offset),
+          ]}
+          rotation={[0, openingRotation(door.side), 0]}
+        >
+          <mesh castShadow receiveShadow position={[0, 0, 0.55]}>
+            <boxGeometry args={[Math.min(bounds.width * 0.66, 4.2), 0.16, 1.15]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.9} />
+          </mesh>
+          <mesh castShadow position={[0, 0.95, 1.08]}>
+            <boxGeometry args={[Math.min(bounds.width * 0.66, 4.2), 0.08, 0.1]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.85} />
+          </mesh>
+          {Array.from({ length: 9 }).map((_, index) => {
+            const railWidth = Math.min(bounds.width * 0.66, 4.2);
+            const x = -railWidth / 2 + (railWidth / 8) * index;
+            return (
+              <mesh key={`rail-${index}`} castShadow position={[x, 0.5, 1.08]}>
+                <boxGeometry args={[0.06, 0.9, 0.06]} />
+                <meshStandardMaterial color={palette.trim} roughness={0.85} />
+              </mesh>
+            );
+          })}
+          <mesh castShadow position={[-0.9, 1.06, 1.08]}>
+            <boxGeometry args={[1.1, 0.24, 0.3]} />
+            <meshStandardMaterial color="#8fae6a" roughness={0.95} />
+          </mesh>
+          <mesh castShadow position={[0.9, 1.06, 1.08]}>
+            <boxGeometry args={[1.1, 0.24, 0.3]} />
+            <meshStandardMaterial color="#c98f7a" roughness={0.95} />
+          </mesh>
+        </group>
+      )}
+
+      {/* 外挂铁梯：给屋顶路线一个可见入口。固定在右墙，避免挡住正立面的门/招牌/钟面 */}
+      {features.ladder && (
+        <group
+          position={[openingCenterX(bounds, "right", 0), wallTop / 2, 0]}
+          rotation={[0, openingRotation("right"), 0]}
+        >
+          {[-0.28, 0.28].map((x) => (
+            <mesh key={`ladder-rail-${x}`} castShadow position={[x, 0, 0.22]}>
+              <boxGeometry args={[0.07, wallTop, 0.07]} />
+              <meshStandardMaterial color="#8b8f94" roughness={0.5} metalness={0.45} />
+            </mesh>
+          ))}
+          {Array.from({ length: Math.floor(wallTop / 0.36) }).map((_, index) => (
+            <mesh key={`rung-${index}`} position={[0, -wallTop / 2 + 0.3 + index * 0.36, 0.22]}>
+              <boxGeometry args={[0.62, 0.05, 0.05]} />
+              <meshStandardMaterial color="#a3a8ad" roughness={0.5} metalness={0.4} />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {/* 钟楼表盘：正立面顶部的一面钟 */}
+      {features.clock && <ClockFace depth={bounds.depth} wallTop={wallTop} />}
+
+      {/* 屋顶 */}
+      {roof.type === "gable" ? (
+        <GableRoof
+          width={bounds.width}
+          depth={bounds.depth}
+          height={wallTop}
+          overhang={overhang}
+          color={palette.roof}
+          wallColor={palette.wall}
+        />
+      ) : (
+        <FlatRoof
+          width={bounds.width}
+          depth={bounds.depth}
+          height={wallTop}
+          overhang={overhang}
+          color={palette.roof}
+          trim={palette.trim}
+          style={data.style}
+        />
+      )}
+    </group>
+  );
+}
+
+const FALLBACK_PALETTE: BuildingPalette = {
+  wall: "#e8a17d",
+  trim: "#f6e3c8",
+  roof: "#c46e50",
+  door: "#7a4a32",
+};
+
+function openingRotation(side: BuildingWallSide): number {
+  if (side === "front") return 0;
+  if (side === "back") return Math.PI;
+  if (side === "right") return Math.PI / 2;
+  return -Math.PI / 2;
+}
+
+/** 门窗在建筑局部坐标中的横向位置（建筑组已挂在中心，故以中心为原点）。 */
+function openingCenterX(bounds: BuildingBounds, side: BuildingWallSide, offset: number): number {
+  if (side === "front") return offset;
+  if (side === "back") return offset;
+  if (side === "right") return bounds.width / 2;
+  return -bounds.width / 2;
+}
+
+function openingCenterZ(bounds: BuildingBounds, side: BuildingWallSide, offset: number): number {
+  if (side === "front") return bounds.depth / 2;
+  if (side === "back") return -bounds.depth / 2;
+  return offset;
+}
+
+/** 单个门窗：外框 + 玻璃/门板 + 生活化细节。局部 +Z 朝室外。 */
+function WallOpening({
+  bounds,
+  opening,
+  palette,
+  residential,
+}: {
+  bounds: BuildingBounds;
+  opening: BuildingOpening;
+  palette: BuildingPalette;
+  residential: boolean;
+}) {
+  const isDoor = opening.kind === "door";
+  const bottom = opening.bottom ?? (isDoor ? 0 : 1.1);
+  const { width, height } = opening;
+  const position: [number, number, number] = [
+    openingCenterX(bounds, opening.side, opening.offset),
+    bottom + height / 2,
+    openingCenterZ(bounds, opening.side, opening.offset),
+  ];
+
+  return (
+    <group position={position} rotation={[0, openingRotation(opening.side), 0]}>
+      {isDoor ? (
+        <>
+          <mesh castShadow position={[0, -0.02, -0.1]}>
+            <boxGeometry args={[width - 0.12, height - 0.06, 0.09]} />
+            <meshStandardMaterial color={palette.door} roughness={0.8} />
+          </mesh>
+          <mesh castShadow position={[0, height / 2 - 0.03, 0.03]}>
+            <boxGeometry args={[width + 0.26, 0.14, 0.14]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.8} />
+          </mesh>
+          {[-1, 1].map((sign) => (
+            <mesh key={`door-jamb-${sign}`} castShadow position={[(sign * (width + 0.1)) / 2, 0, 0.03]}>
+              <boxGeometry args={[0.14, height, 0.14]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+          ))}
+          <mesh position={[width * 0.3, 0, -0.03]}>
+            <sphereGeometry args={[0.055, 10, 10]} />
+            <meshStandardMaterial color="#d9b25f" roughness={0.35} metalness={0.6} />
+          </mesh>
+          {/* 门垫 + 门前台阶 */}
+          <mesh receiveShadow position={[0, -height / 2 + 0.015, 0.5]} scale={[0.85, 0.55, 1]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[1, 1]} />
+            <meshStandardMaterial color="#a4574a" roughness={1} />
+          </mesh>
+          <mesh receiveShadow castShadow position={[0, -height / 2 + 0.05, 0.16]}>
+            <boxGeometry args={[width + 0.5, 0.1, 0.5]} />
+            <meshStandardMaterial color="#c2b49a" roughness={0.95} />
+          </mesh>
+          {/* 门边壁灯 */}
+          <group position={[width / 2 + 0.34, height / 2 - 0.3, 0.12]}>
+            <mesh castShadow>
+              <boxGeometry args={[0.16, 0.24, 0.16]} />
+              <meshStandardMaterial color="#3f3a34" roughness={0.6} metalness={0.4} />
+            </mesh>
+            <mesh position={[0, -0.04, 0.09]}>
+              <boxGeometry args={[0.1, 0.12, 0.04]} />
+              <meshStandardMaterial color="#ffe0a3" emissive="#ffcf7a" emissiveIntensity={1.1} />
+            </mesh>
+          </group>
+        </>
+      ) : (
+        <>
+          {/* 玻璃 */}
+          <mesh position={[0, 0, 0.01]}>
+            <planeGeometry args={[width, height]} />
+            <meshStandardMaterial
+              color="#9fc6cf"
+              emissive="#ffe4a8"
+              emissiveIntensity={0.22}
+              roughness={0.15}
+              metalness={0.1}
+            />
+          </mesh>
+          {/* 窗框四边 + 窗台 */}
+          <mesh castShadow position={[0, height / 2 + 0.05, 0.06]}>
+            <boxGeometry args={[width + 0.24, 0.11, 0.12]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.8} />
+          </mesh>
+          <mesh castShadow position={[0, -height / 2 - 0.06, 0.1]}>
+            <boxGeometry args={[width + 0.3, 0.13, 0.2]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.8} />
+          </mesh>
+          {[-1, 1].map((sign) => (
+            <mesh key={`window-jamb-${sign}`} castShadow position={[(sign * (width + 0.1)) / 2, 0, 0.06]}>
+              <boxGeometry args={[0.1, height, 0.12]} />
+              <meshStandardMaterial color={palette.trim} roughness={0.8} />
+            </mesh>
+          ))}
+          {/* 窗棂 */}
+          <mesh position={[0, 0, 0.045]}>
+            <boxGeometry args={[0.05, height, 0.05]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.8} />
+          </mesh>
+          <mesh position={[0, 0, 0.045]}>
+            <boxGeometry args={[width, 0.05, 0.05]} />
+            <meshStandardMaterial color={palette.trim} roughness={0.8} />
+          </mesh>
+          {/* 木百叶（住宅） */}
+          {residential &&
+            [-1, 1].map((sign) => (
+              <mesh
+                key={`shutter-${sign}`}
+                castShadow
+                position={[sign * (width / 2 + 0.26), 0, 0.04]}
+              >
+                <boxGeometry args={[0.34, height + 0.12, 0.07]} />
+                <meshStandardMaterial color={palette.roof} roughness={0.85} />
+              </mesh>
+            ))}
+          {/* 窗台花箱 */}
+          {residential && (
+            <mesh castShadow position={[0, -height / 2 - 0.2, 0.18]}>
+              <boxGeometry args={[width * 0.9, 0.24, 0.26]} />
+              <meshStandardMaterial color="#8fae6a" roughness={0.95} />
+            </mesh>
+          )}
+        </>
+      )}
+    </group>
+  );
+}
+
+/** 钟楼表盘：铜边圆盘 + 12 时刻度 + 时针分针（静态读数 10:10）。局部 +Z 朝外。 */
+function ClockFace({ depth, wallTop }: { depth: number; wallTop: number }) {
+  const radius = 1.5;
+  const rims = [0, 0.34, 0.68, 1.02, 1.36].map((ratio) => radius * ratio);
+  return (
+    <group position={[0, wallTop - 2.6, depth / 2 + 0.08]}>
+      {/* 表盘 + 铜边 */}
+      <mesh castShadow rotation={[Math.PI / 2, 0, 0]}>
+        <cylinderGeometry args={[radius + 0.14, radius + 0.14, 0.16, 40]} />
+        <meshStandardMaterial color="#8a6a3c" roughness={0.42} metalness={0.55} />
       </mesh>
-      <mesh castShadow position={[0, data.height + 0.62, -data.depth / 2 + 0.08]}>
-        <boxGeometry args={[data.width + 0.35, 0.22, 0.18]} />
-        <meshStandardMaterial color={roofColor} roughness={0.85} />
+      <mesh position={[0, 0, 0.1]} rotation={[Math.PI / 2, 0, 0]}>
+        <cylinderGeometry args={[radius, radius, 0.06, 40]} />
+        <meshStandardMaterial color="#f4ecd8" roughness={0.7} emissive="#ffe6b8" emissiveIntensity={0.16} />
       </mesh>
-      {data.style === "shop" ? (
-        <mesh castShadow position={[data.width * 0.25, data.height + 0.95, -data.depth * 0.2]}>
+      {/* 12 时刻度（长刻度每 3 小时） */}
+      {Array.from({ length: 12 }).map((_, index) => {
+        const angle = (index / 12) * Math.PI * 2;
+        const major = index % 3 === 0;
+        const length = major ? 0.26 : 0.14;
+        return (
+          <mesh
+            key={`tick-${index}`}
+            position={[Math.sin(angle) * (radius - length / 2 - 0.06), Math.cos(angle) * (radius - length / 2 - 0.06), 0.15]}
+            rotation={[0, 0, -angle]}
+          >
+            <boxGeometry args={[major ? 0.07 : 0.045, length, 0.03]} />
+            <meshStandardMaterial color="#4a3a26" roughness={0.6} />
+          </mesh>
+        );
+      })}
+      {/* 指针：10:10 */}
+      <mesh position={[Math.sin(-Math.PI / 3) * 0.42, Math.cos(-Math.PI / 3) * 0.42, 0.19]} rotation={[0, 0, Math.PI / 3]}>
+        <boxGeometry args={[0.09, 0.9, 0.035]} />
+        <meshStandardMaterial color="#2f2418" roughness={0.5} />
+      </mesh>
+      <mesh position={[Math.sin(Math.PI / 3) * 0.55, Math.cos(Math.PI / 3) * 0.55, 0.21]} rotation={[0, 0, -Math.PI / 3]}>
+        <boxGeometry args={[0.06, 1.25, 0.03]} />
+        <meshStandardMaterial color="#2f2418" roughness={0.5} />
+      </mesh>
+      <mesh position={[0, 0, 0.23]}>
+        <sphereGeometry args={[0.09, 12, 12]} />
+        <meshStandardMaterial color="#8a6a3c" roughness={0.4} metalness={0.6} />
+      </mesh>
+      {/* 盘沿四角铆钉，避免大圆盘看起来太"贴纸" */}
+      {rims.slice(1, 3).map((r, index) =>
+        [0, 1, 2, 3].map((quarter) => {
+          const angle = (quarter / 4) * Math.PI * 2 + Math.PI / 4;
+          return (
+            <mesh key={`rivet-${index}-${quarter}`} position={[Math.cos(angle) * r, Math.sin(angle) * r, 0.13]}>
+              <sphereGeometry args={[0.035, 8, 8]} />
+              <meshStandardMaterial color="#6d5330" roughness={0.45} metalness={0.6} />
+            </mesh>
+          );
+        }),
+      )}
+    </group>
+  );
+}
+
+/** 双坡屋顶：两块斜板 + 山墙三角，屋脊沿 X 轴。 */
+function GableRoof({
+  width,
+  depth,
+  height,
+  overhang,
+  color,
+  wallColor,
+}: {
+  width: number;
+  depth: number;
+  height: number;
+  overhang: number;
+  color: string;
+  wallColor: string;
+}) {
+  const half = depth / 2 + overhang;
+  const rise = depth * 0.28;
+  const angle = Math.atan2(rise, half);
+  const slabLength = Math.hypot(half, rise);
+
+  return (
+    <group>
+      <mesh castShadow receiveShadow position={[0, height + rise / 2, half / 2]} rotation={[angle, 0, 0]}>
+        <boxGeometry args={[width + overhang * 2, 0.18, slabLength]} />
+        <meshStandardMaterial color={color} roughness={0.9} />
+      </mesh>
+      <mesh castShadow receiveShadow position={[0, height + rise / 2, -half / 2]} rotation={[-angle, 0, 0]}>
+        <boxGeometry args={[width + overhang * 2, 0.18, slabLength]} />
+        <meshStandardMaterial color={color} roughness={0.9} />
+      </mesh>
+      {/* 屋脊 */}
+      <mesh castShadow position={[0, height + rise + 0.06, 0]}>
+        <boxGeometry args={[width + overhang * 2 + 0.1, 0.14, 0.22]} />
+        <meshStandardMaterial color={color} roughness={0.85} />
+      </mesh>
+      {/* 山墙三角：两端（±X）封口，三角形在 YZ 平面内，顶点落在屋脊 */}
+      {[-1, 1].map((sign) => (
+        <mesh
+          key={`gable-${sign}`}
+          castShadow
+          position={[sign * (width / 2 - 0.02), height, 0]}
+          rotation={[0, (sign * Math.PI) / 2, 0]}
+        >
+          <shapeGeometry args={[gableShape(depth, rise)]} />
+          <meshStandardMaterial color={wallColor} roughness={0.9} side={THREE.DoubleSide} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+function gableShape(span: number, rise: number): THREE.Shape {
+  const shape = new THREE.Shape();
+  shape.moveTo(-span / 2, 0);
+  shape.lineTo(span / 2, 0);
+  shape.lineTo(0, rise);
+  shape.closePath();
+  return shape;
+}
+
+/** 平屋顶：女儿墙 + 空调外机/烟囱/水塔一类轮廓细节。 */
+function FlatRoof({
+  width,
+  depth,
+  height,
+  overhang,
+  color,
+  trim,
+  style,
+}: {
+  width: number;
+  depth: number;
+  height: number;
+  overhang: number;
+  color: string;
+  trim: string;
+  style: string;
+}) {
+  return (
+    <group>
+      <mesh castShadow receiveShadow position={[0, height + 0.25, 0]}>
+        <boxGeometry args={[width + overhang * 2, 0.5, depth + overhang * 2]} />
+        <meshStandardMaterial color={color} roughness={0.9} />
+      </mesh>
+      {/* 女儿墙 */}
+      {[-1, 1].map((sign) => (
+        <mesh key={`parapet-z-${sign}`} castShadow position={[0, height + 0.62, (sign * (depth + overhang * 2)) / 2]}>
+          <boxGeometry args={[width + overhang * 2, 0.3, 0.16]} />
+          <meshStandardMaterial color={trim} roughness={0.9} />
+        </mesh>
+      ))}
+      {[-1, 1].map((sign) => (
+        <mesh key={`parapet-x-${sign}`} castShadow position={[(sign * (width + overhang * 2)) / 2, height + 0.62, 0]}>
+          <boxGeometry args={[0.16, 0.3, depth + overhang * 2]} />
+          <meshStandardMaterial color={trim} roughness={0.9} />
+        </mesh>
+      ))}
+      {/* 屋顶设备 */}
+      {style === "shop" ? (
+        <mesh castShadow position={[width * 0.22, height + 0.85, -depth * 0.18]}>
           <boxGeometry args={[0.9, 0.5, 0.7]} />
-          <meshStandardMaterial color="#b8c0c2" roughness={0.6} metalness={0.2} />
+          <meshStandardMaterial color="#b8c0c2" roughness={0.55} metalness={0.25} />
         </mesh>
       ) : (
-        <mesh castShadow position={[-data.width * 0.24, data.height + 1.1, data.depth * 0.16]}>
+        <mesh castShadow position={[-width * 0.22, height + 1.0, depth * 0.14]}>
           <boxGeometry args={[0.62, 1.1, 0.62]} />
           <meshStandardMaterial color="#a66a50" roughness={0.9} />
         </mesh>
       )}
-
-      {/* 窗户 */}
-      {data.height >= 3 && windows}
     </group>
   );
 }
@@ -795,7 +1253,7 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
     );
 
     if (dirRef.current) {
-      dirRef.current.intensity = (1.0 + sun * 0.7) * (1 - rainIntensity * 0.4);
+      dirRef.current.intensity = (1.25 + sun * 0.55) * (1 - rainIntensity * 0.4);
       dirRef.current.color.copy(SUN_COLOR_LOW).lerp(SUN_COLOR_HIGH, sun);
       dirRef.current.position.set(
         -26 + Math.sin(phase * Math.PI * 2) * 10,
@@ -804,12 +1262,12 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
       );
     }
     if (hemiRef.current) {
-      hemiRef.current.intensity = 0.45 + sun * 0.3;
+      hemiRef.current.intensity = 0.32 + sun * 0.18;
       tint.copy(HORIZON_WARM).lerp(HORIZON_DAY, sun);
       hemiRef.current.color.copy(tint);
     }
     if (ambientRef.current) {
-      ambientRef.current.intensity = 0.42 + sun * 0.22;
+      ambientRef.current.intensity = 0.2 + sun * 0.1;
     }
 
     horizon.copy(HORIZON_WARM).lerp(HORIZON_DAY, sun);
@@ -853,8 +1311,8 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
 
   return (
     <>
-      <hemisphereLight ref={hemiRef} args={["#ffe7c4", "#546e53", 0.7]} />
-      <ambientLight ref={ambientRef} intensity={0.6} />
+      <hemisphereLight ref={hemiRef} args={["#ffe7c4", "#546e53", 0.5]} />
+      <ambientLight ref={ambientRef} intensity={0.3} />
       <directionalLight
         ref={dirRef}
         castShadow={shadows}
@@ -932,11 +1390,12 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
 function isDecorBlocked(x: number, z: number, avoidPlaza: boolean): boolean {
   if (avoidPlaza && Math.hypot(x, z) < 13.5) return true;
   for (const building of BUILDINGS) {
+    const bounds = getBuildingBounds(building);
     if (
-      x > building.x - building.width / 2 - 1.4 &&
-      x < building.x + building.width / 2 + 1.4 &&
-      z > building.z - building.depth / 2 - 1.4 &&
-      z < building.z + building.depth / 2 + 1.4
+      x > bounds.minX - 1.4 &&
+      x < bounds.maxX + 1.4 &&
+      z > bounds.minZ - 1.4 &&
+      z < bounds.maxZ + 1.4
     ) {
       return true;
     }
@@ -976,11 +1435,11 @@ function Decorations() {
   const flowerRef = useRef<THREE.InstancedMesh>(null);
 
   const resources = useMemo(() => {
-    const grassGeometry = new THREE.ConeGeometry(0.09, 0.34, 4);
+    const grassGeometry = new THREE.ConeGeometry(0.055, 0.22, 4);
     const stoneGeometry = new THREE.DodecahedronGeometry(0.18, 0);
     const stemGeometry = new THREE.CylinderGeometry(0.015, 0.02, 0.22, 4);
     const flowerGeometry = new THREE.IcosahedronGeometry(0.07, 0);
-    const grassMaterial = new THREE.MeshStandardMaterial({ color: "#5f8a4c", roughness: 1 });
+    const grassMaterial = new THREE.MeshStandardMaterial({ color: "#7ba55f", roughness: 1 });
     const stoneMaterial = new THREE.MeshStandardMaterial({ color: "#9a927f", roughness: 1 });
     const stemMaterial = new THREE.MeshStandardMaterial({ color: "#4f7a43", roughness: 1 });
     const flowerMaterial = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.8 });
@@ -1001,7 +1460,7 @@ function Decorations() {
     const grassMesh = grassRef.current;
     if (grassMesh) {
       grass.forEach((point, index) => {
-        dummy.position.set(point.x, 0.17 * point.scale, point.z);
+        dummy.position.set(point.x, 0.11 * point.scale, point.z);
         dummy.rotation.set(0, point.rotation, 0);
         dummy.scale.set(point.scale, point.scale, point.scale);
         dummy.updateMatrix();
@@ -1111,12 +1570,14 @@ function CameraRig({
   sceneStateRef,
   look,
   keys,
+  inputTrack,
   shakeRef,
   localStateRef,
 }: {
   sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
   look: LookRef;
   keys: Set<string>;
+  inputTrack: React.MutableRefObject<{ lastMoveSequence: number }>;
   shakeRef: React.MutableRefObject<HitstopRef["current"]>;
   localStateRef: React.MutableRefObject<LocalMotionState>;
 }) {
@@ -1191,27 +1652,62 @@ function CameraRig({
       const step = speed * sprint * dt;
       const nextX = clampAxis(st.pos.x + mx * step, radius, WORLD_HALF_WIDTH);
       const nextZ = clampAxis(st.pos.z + mz * step, radius, WORLD_HALF_DEPTH);
-      st.pos.x = isBlockedAt(nextX, st.pos.z, radius) ? st.pos.x : nextX;
-      st.pos.z = isBlockedAt(st.pos.x, nextZ, radius) ? st.pos.z : nextZ;
+      st.pos.x = isBlockedAt(nextX, st.pos.z, radius, st.pos.y) ? st.pos.x : nextX;
+      st.pos.z = isBlockedAt(st.pos.x, nextZ, radius, st.pos.y) ? st.pos.z : nextZ;
     }
 
-    // ---------- 跳跃（Space 边沿触发，仅本地表现层）----------
+    // ---------- 跳跃 + walkable 顶面站立 ----------
+    // 跳跃速度/重力/最大高度（与设计文档 §8.2 一致）
+    const JUMP_VY = MOVEMENT.JUMP_SPEED_MPS;
+    const JUMP_GRAVITY = MOVEMENT.GRAVITY_MPS2;
+    const WALKABLE_STAND_TOLERANCE = 0.35; // 距离 walkable 顶面此范围内允许"落上去"
+
     const spaceNow = keys.has("Space");
+    const groundY = localActor.position.y; // 服务端权威的当前地面 Y（=0，或上一次的 walkable 顶面 Y）
     if (spaceNow && !st.prevSpace && st.grounded && localActor.hp > 0) {
-      st.velY = 6;
+      st.velY = JUMP_VY;
       st.grounded = false;
+      st.jumpBaseY = st.pos.y; // 起跳时的 Y，供下落时检测参考
     }
     st.prevSpace = spaceNow;
+
     if (!st.grounded) {
-      st.velY -= 18 * dt;
+      st.velY -= JUMP_GRAVITY * dt;
       st.pos.y += st.velY * dt;
-      if (st.pos.y <= localActor.position.y) {
-        st.pos.y = localActor.position.y;
+
+      // --- 落地检测 ---
+      let landed = false;
+
+      // 1) 服务端权威地面（始终可落）
+      if (st.pos.y <= groundY) {
+        st.pos.y = groundY;
+        landed = true;
+      }
+
+      // 2) walkable 顶面（从上方下落时"踩上去"）
+      if (!landed && st.velY <= 0) {
+        const walkableTop = findStandableTopY(
+          st.pos.x, st.pos.z,
+          st.pos.y - WALKABLE_STAND_TOLERANCE * 2,
+          st.pos.y + WALKABLE_STAND_TOLERANCE,
+        );
+        if (walkableTop !== null && st.pos.y <= walkableTop + WALKABLE_STAND_TOLERANCE) {
+          st.pos.y = walkableTop;
+          landed = true;
+        }
+      }
+
+      if (landed) {
         st.velY = 0;
         st.grounded = true;
+        st.jumpBaseY = st.pos.y; // 记录新的起跳基准面
       }
     } else {
-      st.pos.y = localActor.position.y;
+      // 地面状态：让 pos.y 缓慢对齐到权威地面或当前 walkable 顶面
+      // 但不做强制对齐（保留上一次 jumpBaseY），只服务端校正时会纠正
+      if (Math.abs(st.pos.y - groundY) > 0.01 && groundY === 0) {
+        st.pos.y = groundY;
+      }
     }
 
     // =====================================================================
@@ -1221,9 +1717,11 @@ function CameraRig({
     //   服务端始终落后一个快照往返（~0.4m @6m/s），这是预测的本意。
     //   每帧拉一次是"一抽一抽"的根因。
     //
-    // - **从 moving → !moving 的边沿**：只处理超过死区的偏差，并在 ~400ms 内
-    //   用 smoothstep 缓慢落定。典型 0.1～0.3m 的网络领先量不修正，
-    //   否则每次松键都会“向前滑一下”，体感就像联机延迟。
+    // - **停止边沿**：不能立刻拿当前快照校正。松开按键时服务端还在处理
+    //   最后一批移动输入，快照里的位置落后客户端一个往返；此时校正等于
+    //   把角色往回拽，也就是"移动完被轻微拉回"。先记录停止输入的序号，
+    //   等快照里的 ack（Actor.sequence）追上后再比对，这时目标位置才是
+    //   服务端停稳后的最终位置，残差通常 < 0.2m，不会触发可见的回弹。
     //
     // - **瞬移线以上**（撞墙卡死/传送/击退/复活）：无论在不在移动，
     //   直接对齐，避免穿模。
@@ -1237,15 +1735,18 @@ function CameraRig({
       st.pos.x = localActor.position.x;
       st.pos.z = localActor.position.z;
       st.snapStartAt = 0;
+      st.stopAckSequence = 0;
     } else if (inputActive) {
       // 移动中 → 自由预测，不触发任何校正。中途按键取消正在进行的落定。
       st.snapStartAt = 0;
-    } else if (wasMoving && !st.moving && st.snapStartAt === 0 && sdist > 0.35) {
-      // 从 moving 变停止 → 仅对明显偏差启动一次缓慢落定
-      st.snapStartAt = performance.now();
-      st.snapFrom.copy(st.pos);
-      st.snapTarget.set(localActor.position.x, st.pos.y, localActor.position.z);
-    } else if (st.snapStartAt > 0) {
+      st.stopAckSequence = 0;
+    } else if (wasMoving && !st.moving && st.snapStartAt === 0 && st.stopAckSequence === 0) {
+      // 停止边沿：只登记「停止输入」的序号，等 ack，不做位置修正
+      st.stopAckSequence = inputTrack.current.lastMoveSequence + 1;
+      st.stopAckSince = performance.now();
+    }
+
+    if (st.snapStartAt > 0) {
       // 落定进行中：400ms smoothstep，起止都没有速度突变
       const elapsed = performance.now() - st.snapStartAt;
       const t = Math.min(1, elapsed / 400);
@@ -1253,6 +1754,18 @@ function CameraRig({
       st.pos.x = st.snapFrom.x + (st.snapTarget.x - st.snapFrom.x) * eased;
       st.pos.z = st.snapFrom.z + (st.snapTarget.z - st.snapFrom.z) * eased;
       if (t >= 1) st.snapStartAt = 0;
+    } else if (
+      st.stopAckSequence > 0 &&
+      (localActor.sequence >= st.stopAckSequence ||
+        performance.now() - st.stopAckSince > STOP_ACK_TIMEOUT_MS)
+    ) {
+      // 服务端已处理停止输入（或超时兜底）→ 此时快照位置才是最终位置
+      st.stopAckSequence = 0;
+      if (sdist > STOP_CORRECTION_DEADZONE_M) {
+        st.snapStartAt = performance.now();
+        st.snapFrom.copy(st.pos);
+        st.snapTarget.set(localActor.position.x, st.pos.y, localActor.position.z);
+      }
     }
 
     // =====================================================================
@@ -1747,10 +2260,67 @@ function StompWarning({
 /* PropMesh — 场景道具（保留）                                                  */
 /* ========================================================================= */
 
-function PropMesh({ kind, position }: { kind: string; position: Vec3 }) {
+function PropMesh({
+  kind,
+  position,
+  scale = 1,
+  yaw = 0,
+}: {
+  kind: string;
+  position: Vec3;
+  scale?: number;
+  yaw?: number;
+}) {
+  // 清单里登记了真实模型就用 GLB，否则（没登记/没加载完/加载失败）回退程序化几何
+  const model = usePropModel(kind);
+  return (
+    <group
+      position={[position.x, position.y, position.z]}
+      rotation={[0, (yaw * Math.PI) / 180, 0]}
+      scale={scale}
+    >
+      {model ? <primitive object={model} /> : <ProceduralProp kind={kind} />}
+    </group>
+  );
+}
+
+/** 已有程序化几何的道具类型；未登记的类型回退成占位方块，方便发现遗漏。 */
+const KNOWN_PROP_KINDS = new Set([
+  "fountain",
+  "bench",
+  "crate",
+  "lamp",
+  "tree",
+  "flowerbox",
+  "ammoCrate",
+  "weaponRack",
+  "planter",
+  "bike",
+  "trashcan",
+  "barrel",
+  "cardboard",
+  "mailbox",
+  "menuboard",
+  "sandwichboard",
+  "flowercart",
+  "icecreamcart",
+  "catbed",
+  "flagpole",
+  "laundry",
+  "bush",
+  "flowers",
+  "rock",
+  "log",
+  "pottedplant",
+  "woodsign",
+  "walllamp",
+]);
+
+/** 程序化回退几何：接入真实模型管线之前的那套形状，保持零资产时画面不变。 */
+function ProceduralProp({ kind }: { kind: string }) {
   const woodMap = WOOD_TEX ?? undefined;
   return (
-    <group position={[position.x, position.y, position.z]}>
+    <>
       {kind === "fountain" && (
         <>
           <mesh castShadow receiveShadow position={[0, 0.35, 0]}>
@@ -1956,15 +2526,450 @@ function PropMesh({ kind, position }: { kind: string; position: Vec3 }) {
           </mesh>
         </group>
       )}
-      {!["fountain", "bench", "crate", "lamp", "tree", "flowerbox", "ammoCrate", "weaponRack"].includes(
-        kind,
-      ) && (
+      {kind === "planter" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.28, 0]}>
+            <boxGeometry args={[1.3, 0.56, 1.3]} />
+            <meshStandardMaterial color="#b9ae98" roughness={0.95} />
+          </mesh>
+          <mesh position={[0, 0.53, 0]}>
+            <boxGeometry args={[1.12, 0.1, 1.12]} />
+            <meshStandardMaterial color="#4a3928" roughness={1} />
+          </mesh>
+          {(
+            [
+              [-0.28, -0.26, 0.34],
+              [0.3, -0.05, 0.42],
+              [0.02, 0.3, 0.36],
+            ] as const
+          ).map(([x, z, r], index) => (
+            <mesh key={`shrub-${index}`} castShadow position={[x, 0.66, z]}>
+              <sphereGeometry args={[r, 10, 8]} />
+              <meshStandardMaterial color={index % 2 === 0 ? "#6f9c5c" : "#84ae6a"} roughness={0.95} />
+            </mesh>
+          ))}
+        </>
+      )}
+
+      {kind === "bike" && (
+        <group>
+          {[-0.62, 0.62].map((x) => (
+            <mesh key={`wheel-${x}`} castShadow position={[x, 0.35, 0]} rotation={[Math.PI / 2, 0, 0]}>
+              <torusGeometry args={[0.33, 0.045, 8, 20]} />
+              <meshStandardMaterial color="#3a3f44" roughness={0.6} metalness={0.35} />
+            </mesh>
+          ))}
+          <mesh castShadow position={[0, 0.62, 0]} rotation={[0, 0, Math.PI / 2.6]}>
+            <cylinderGeometry args={[0.035, 0.035, 1.05, 8]} />
+            <meshStandardMaterial color="#cc5b4a" roughness={0.5} metalness={0.35} />
+          </mesh>
+          <mesh castShadow position={[-0.2, 0.5, 0]}>
+            <cylinderGeometry args={[0.03, 0.03, 0.62, 8]} />
+            <meshStandardMaterial color="#cc5b4a" roughness={0.5} metalness={0.35} />
+          </mesh>
+          <mesh castShadow position={[0.5, 0.88, 0]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[0.025, 0.025, 0.5, 8]} />
+            <meshStandardMaterial color="#3a3f44" roughness={0.5} metalness={0.4} />
+          </mesh>
+          <mesh castShadow position={[-0.42, 0.86, 0]}>
+            <boxGeometry args={[0.26, 0.08, 0.14]} />
+            <meshStandardMaterial color="#4a3a30" roughness={0.85} />
+          </mesh>
+          <mesh castShadow position={[0.02, 0.78, 0]}>
+            <boxGeometry args={[0.42, 0.06, 0.16]} />
+            <meshStandardMaterial color="#c9a06a" roughness={0.9} />
+          </mesh>
+        </group>
+      )}
+
+      {kind === "trashcan" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.5, 0]}>
+            <cylinderGeometry args={[0.31, 0.27, 1.0, 14]} />
+            <meshStandardMaterial color="#5f6b63" roughness={0.7} metalness={0.25} />
+          </mesh>
+          {[0.28, 0.72].map((y) => (
+            <mesh key={`rib-${y}`} position={[0, y, 0]}>
+              <torusGeometry args={[0.31, 0.02, 6, 16]} />
+              <meshStandardMaterial color="#7b877f" roughness={0.6} metalness={0.4} />
+            </mesh>
+          ))}
+          <mesh castShadow position={[0, 1.04, 0]}>
+            <cylinderGeometry args={[0.34, 0.34, 0.09, 14]} />
+            <meshStandardMaterial color="#48534c" roughness={0.65} metalness={0.3} />
+          </mesh>
+          <mesh position={[0, 1.1, 0]}>
+            <cylinderGeometry args={[0.09, 0.09, 0.06, 8]} />
+            <meshStandardMaterial color="#2f3833" roughness={0.7} />
+          </mesh>
+        </>
+      )}
+
+      {kind === "barrel" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.5, 0]}>
+            <cylinderGeometry args={[0.34, 0.3, 1.0, 14]} />
+            <meshStandardMaterial color="#8a6a44" roughness={0.85} />
+          </mesh>
+          {[0.18, 0.5, 0.82].map((y) => (
+            <mesh key={`hoop-${y}`} position={[0, y, 0]} castShadow>
+              <torusGeometry args={[0.34, 0.035, 6, 18]} />
+              <meshStandardMaterial color="#59606a" roughness={0.55} metalness={0.5} />
+            </mesh>
+          ))}
+          <mesh position={[0, 1.02, 0]}>
+            <cylinderGeometry args={[0.31, 0.31, 0.05, 14]} />
+            <meshStandardMaterial color="#6f5335" roughness={0.9} />
+          </mesh>
+        </>
+      )}
+
+      {kind === "cardboard" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.24, 0]}>
+            <boxGeometry args={[0.82, 0.48, 0.62]} />
+            <meshStandardMaterial color="#c9a978" roughness={1} />
+          </mesh>
+          <mesh castShadow position={[0.06, 0.62, 0.04]} rotation={[0, 0.22, 0]}>
+            <boxGeometry args={[0.62, 0.28, 0.5]} />
+            <meshStandardMaterial color="#d7b98a" roughness={1} />
+          </mesh>
+          <mesh position={[0, 0.48, 0]}>
+            <boxGeometry args={[0.84, 0.03, 0.12]} />
+            <meshStandardMaterial color="#dcd0b6" roughness={0.9} />
+          </mesh>
+        </>
+      )}
+
+      {kind === "mailbox" && (
+        <>
+          <mesh castShadow position={[0, 0.5, 0]}>
+            <cylinderGeometry args={[0.07, 0.08, 1.0, 8]} />
+            <meshStandardMaterial color="#6c5a48" roughness={0.9} />
+          </mesh>
+          <mesh castShadow position={[0, 1.2, 0]}>
+            <boxGeometry args={[0.44, 0.4, 0.34]} />
+            <meshStandardMaterial color="#c05a4c" roughness={0.6} metalness={0.2} />
+          </mesh>
+          <mesh castShadow position={[0, 1.42, 0]} rotation={[Math.PI / 2, 0, 0]}>
+            <cylinderGeometry args={[0.17, 0.17, 0.44, 12, 1, false, 0, Math.PI]} />
+            <meshStandardMaterial color="#c05a4c" roughness={0.6} metalness={0.2} />
+          </mesh>
+          <mesh position={[0, 1.24, 0.18]}>
+            <boxGeometry args={[0.3, 0.05, 0.02]} />
+            <meshStandardMaterial color="#f0e2c8" roughness={0.8} />
+          </mesh>
+          <mesh castShadow position={[0.2, 1.4, 0]}>
+            <boxGeometry args={[0.04, 0.24, 0.04]} />
+            <meshStandardMaterial color="#d9b25f" roughness={0.5} metalness={0.4} />
+          </mesh>
+        </>
+      )}
+
+      {(kind === "menuboard" || kind === "sandwichboard") && (
+        <group>
+          {[-1, 1].map((sign) => (
+            <mesh
+              key={`board-${sign}`}
+              castShadow
+              position={[0, 0.52, sign * 0.16]}
+              rotation={[sign * 0.22, 0, 0]}
+            >
+              <boxGeometry args={[0.82, 1.02, 0.06]} />
+              <meshStandardMaterial color="#3f5245" roughness={0.95} />
+            </mesh>
+          ))}
+          <mesh position={[0, 0.58, 0.2]} rotation={[0.22, 0, 0]}>
+            <boxGeometry args={[0.6, 0.62, 0.015]} />
+            <meshStandardMaterial color="#f1e6cc" roughness={1} />
+          </mesh>
+          <mesh position={[0, 0.56, -0.2]} rotation={[-0.22, 0, 0]}>
+            <boxGeometry args={[0.6, 0.62, 0.015]} />
+            <meshStandardMaterial color="#e7dcc2" roughness={1} />
+          </mesh>
+        </group>
+      )}
+
+      {kind === "flowercart" && (
+        <group>
+          <mesh castShadow receiveShadow position={[0, 0.62, 0]}>
+            <boxGeometry args={[1.7, 0.12, 0.9]} />
+            <meshStandardMaterial color="#b98a62" roughness={0.9} />
+          </mesh>
+          {[-0.68, 0.68].map((x) => (
+            <mesh key={`cart-wheel-${x}`} castShadow position={[x, 0.28, 0.48]} rotation={[Math.PI / 2, 0, 0]}>
+              <torusGeometry args={[0.26, 0.04, 6, 14]} />
+              <meshStandardMaterial color="#4a4038" roughness={0.7} />
+            </mesh>
+          ))}
+          {[
+            [-0.5, "#e7779b"],
+            [-0.16, "#f2c14e"],
+            [0.2, "#e7779b"],
+            [0.52, "#f08a5d"],
+          ].map(([x, color]) => (
+            <group key={`cart-flower-${x}`} position={[Number(x), 0.78, 0]}>
+              <mesh castShadow>
+                <cylinderGeometry args={[0.16, 0.11, 0.22, 8]} />
+                <meshStandardMaterial color="#a9744a" roughness={0.95} />
+              </mesh>
+              <mesh position={[0, 0.2, 0]}>
+                <sphereGeometry args={[0.18, 8, 6]} />
+                <meshStandardMaterial color={String(color)} roughness={0.8} />
+              </mesh>
+            </group>
+          ))}
+        </group>
+      )}
+
+      {kind === "icecreamcart" && (
+        <group>
+          <mesh castShadow receiveShadow position={[0, 0.7, 0]}>
+            <boxGeometry args={[2.0, 0.9, 1.05]} />
+            <meshStandardMaterial color="#f2e2c8" roughness={0.8} />
+          </mesh>
+          <mesh position={[0, 0.7, 0.53]}>
+            <boxGeometry args={[1.5, 0.5, 0.04]} />
+            <meshStandardMaterial color="#8fc6cf" roughness={0.3} metalness={0.15} />
+          </mesh>
+          {[-0.72, 0.72].map((x) => (
+            <mesh key={`ic-wheel-${x}`} castShadow position={[x, 0.26, 0.5]} rotation={[Math.PI / 2, 0, 0]}>
+              <torusGeometry args={[0.24, 0.05, 6, 14]} />
+              <meshStandardMaterial color="#4a4038" roughness={0.7} />
+            </mesh>
+          ))}
+          {[-0.85, 0.85].map((x) =>
+            [-0.45, 0.45].map((z) => (
+              <mesh key={`ic-post-${x}-${z}`} position={[x, 1.5, z]}>
+                <cylinderGeometry args={[0.03, 0.03, 0.9, 6]} />
+                <meshStandardMaterial color="#d9cbb2" roughness={0.8} />
+              </mesh>
+            )),
+          )}
+          <mesh castShadow position={[0, 1.98, 0]}>
+            <boxGeometry args={[2.1, 0.09, 1.25]} />
+            <meshStandardMaterial color="#e06a5a" roughness={0.85} />
+          </mesh>
+          {/* 冰淇淋招牌 */}
+          <group position={[0.6, 2.24, 0]}>
+            <mesh castShadow>
+              <coneGeometry args={[0.16, 0.34, 10]} />
+              <meshStandardMaterial color="#d8ab6a" roughness={0.9} />
+            </mesh>
+            <mesh position={[0, 0.26, 0]}>
+              <sphereGeometry args={[0.17, 10, 8]} />
+              <meshStandardMaterial color="#f7d2dc" roughness={0.7} />
+            </mesh>
+          </group>
+        </group>
+      )}
+
+      {kind === "catbed" && (
+        <>
+          <mesh castShadow receiveShadow position={[0, 0.1, 0]} rotation={[Math.PI / 2, 0, 0]}>
+            <torusGeometry args={[0.32, 0.1, 8, 18]} />
+            <meshStandardMaterial color="#c98a7a" roughness={1} />
+          </mesh>
+          <mesh receiveShadow position={[0, 0.09, 0]}>
+            <cylinderGeometry args={[0.3, 0.3, 0.1, 16]} />
+            <meshStandardMaterial color="#f0dccb" roughness={1} />
+          </mesh>
+          <mesh castShadow position={[0, 0.26, 0]}>
+            <sphereGeometry args={[0.2, 12, 10]} />
+            <meshStandardMaterial color="#e8b56a" roughness={0.95} />
+          </mesh>
+          <mesh castShadow position={[0.04, 0.34, 0.14]}>
+            <sphereGeometry args={[0.13, 10, 8]} />
+            <meshStandardMaterial color="#f0c27d" roughness={0.95} />
+          </mesh>
+          {[-0.07, 0.07].map((x) => (
+            <mesh key={`ear-${x}`} position={[x + 0.04, 0.45, 0.14]} rotation={[0, 0, 0.2]}>
+              <coneGeometry args={[0.05, 0.1, 6]} />
+              <meshStandardMaterial color="#e8b56a" roughness={0.95} />
+            </mesh>
+          ))}
+        </>
+      )}
+
+      {kind === "flagpole" && (
+        <group>
+          <mesh castShadow position={[0, 2.3, 0]}>
+            <cylinderGeometry args={[0.06, 0.08, 4.6, 8]} />
+            <meshStandardMaterial color="#d9d2c2" roughness={0.6} metalness={0.2} />
+          </mesh>
+          <mesh castShadow position={[0.5, 3.9, 0]}>
+            <boxGeometry args={[0.9, 0.5, 0.03]} />
+            <meshStandardMaterial color="#e06a5a" roughness={0.85} />
+          </mesh>
+          {[0, 1, 2, 3, 4].map((index) => (
+            <mesh
+              key={`pennant-${index}`}
+              position={[-0.9 + index * 0.45, 3.2 - Math.sin(index / 1.6) * 0.12, 0]}
+              rotation={[0, 0, Math.PI]}
+            >
+              <coneGeometry args={[0.14, 0.3, 4]} />
+              <meshStandardMaterial
+                color={["#e7779b", "#f2c14e", "#7fc3a6", "#8fb6e0", "#f08a5d"][index]}
+                roughness={0.85}
+              />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {kind === "laundry" && (
+        <group>
+          {[-2.6, 2.6].map((x) => (
+            <mesh key={`laundry-post-${x}`} castShadow position={[x, 1.15, 0]}>
+              <cylinderGeometry args={[0.05, 0.06, 2.3, 8]} />
+              <meshStandardMaterial color="#8a7a63" roughness={0.9} />
+            </mesh>
+          ))}
+          <mesh position={[0, 2.24, 0]} rotation={[0, 0, Math.PI / 2]}>
+            <cylinderGeometry args={[0.012, 0.012, 5.2, 6]} />
+            <meshStandardMaterial color="#e8e2d2" roughness={0.9} />
+          </mesh>
+          {[
+            [-1.5, "#e8f0f4"],
+            [-0.6, "#f2c14e"],
+            [0.4, "#8fc6cf"],
+            [1.3, "#e7779b"],
+          ].map(([x, color]) => (
+            <mesh key={`cloth-${x}`} castShadow position={[Number(x), 1.86, 0]}>
+              <boxGeometry args={[0.52, 0.72, 0.02]} />
+              <meshStandardMaterial color={String(color)} roughness={1} />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {kind === "bush" && (
+        <group>
+          {(
+            [
+              [0, 0.34, 0, 0.44],
+              [-0.3, 0.28, 0.16, 0.3],
+              [0.28, 0.3, -0.14, 0.32],
+            ] as const
+          ).map(([x, y, z, r], index) => (
+            <mesh key={`bush-${index}`} castShadow receiveShadow position={[x, y, z]}>
+              <sphereGeometry args={[r, 10, 8]} />
+              <meshStandardMaterial color={index === 0 ? "#5f8a4e" : "#729c5c"} roughness={0.95} />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {kind === "flowers" && (
+        <group>
+          {(
+            [
+              [-0.16, 0.1, "#e7779b"],
+              [0.05, -0.12, "#f2c14e"],
+              [0.18, 0.12, "#f08a5d"],
+              [-0.04, 0.16, "#a98bd6"],
+            ] as const
+          ).map(([x, z, color], index) => (
+            <group key={`flower-${index}`} position={[x, 0, z]}>
+              <mesh castShadow position={[0, 0.16, 0]}>
+                <cylinderGeometry args={[0.015, 0.02, 0.32, 5]} />
+                <meshStandardMaterial color="#5f7f4a" roughness={0.95} />
+              </mesh>
+              <mesh position={[0, 0.34, 0]}>
+                <sphereGeometry args={[0.07, 8, 6]} />
+                <meshStandardMaterial color={color} roughness={0.85} />
+              </mesh>
+            </group>
+          ))}
+        </group>
+      )}
+
+      {kind === "rock" && (
+        <mesh castShadow receiveShadow position={[0, 0.24, 0]} scale={[1.25, 0.62, 0.95]}>
+          <dodecahedronGeometry args={[0.62, 0]} />
+          <meshStandardMaterial color="#9b9a92" roughness={0.98} />
+        </mesh>
+      )}
+
+      {kind === "log" && (
+        <group>
+          {[0.16, 0.42].map((y, index) => (
+            <mesh
+              key={`log-${y}`}
+              castShadow
+              receiveShadow
+              position={[index === 0 ? -0.1 : 0.1, y, 0]}
+              rotation={[0, index === 0 ? 0.1 : -0.12, Math.PI / 2]}
+            >
+              <cylinderGeometry args={[0.16, 0.16, 1.15, 10]} />
+              <meshStandardMaterial color="#8a6a48" roughness={0.95} />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {kind === "pottedplant" && (
+        <group>
+          <mesh castShadow receiveShadow position={[0, 0.2, 0]}>
+            <cylinderGeometry args={[0.22, 0.16, 0.4, 10]} />
+            <meshStandardMaterial color="#b5714f" roughness={0.95} />
+          </mesh>
+          <mesh position={[0, 0.4, 0]}>
+            <cylinderGeometry args={[0.2, 0.2, 0.04, 10]} />
+            <meshStandardMaterial color="#4a3928" roughness={1} />
+          </mesh>
+          {(
+            [
+              [0, 0.62, 0, 0.2],
+              [-0.12, 0.54, 0.06, 0.14],
+              [0.1, 0.56, -0.08, 0.15],
+            ] as const
+          ).map(([x, y, z, r], index) => (
+            <mesh key={`leaf-${index}`} castShadow position={[x, y, z]}>
+              <sphereGeometry args={[r, 8, 6]} />
+              <meshStandardMaterial color={index === 0 ? "#5f8a4e" : "#749c5c"} roughness={0.95} />
+            </mesh>
+          ))}
+        </group>
+      )}
+
+      {kind === "woodsign" && (
+        <group>
+          <mesh castShadow position={[0, 0.5, 0]}>
+            <boxGeometry args={[0.1, 1.0, 0.1]} />
+            <meshStandardMaterial color="#8a6a48" roughness={0.95} />
+          </mesh>
+          <mesh castShadow position={[0, 0.86, 0.04]}>
+            <boxGeometry args={[0.8, 0.34, 0.06]} />
+            <meshStandardMaterial color="#c9a978" roughness={0.95} />
+          </mesh>
+        </group>
+      )}
+
+      {kind === "walllamp" && (
+        <group>
+          <mesh castShadow position={[0, 0.06, 0.1]}>
+            <boxGeometry args={[0.08, 0.08, 0.24]} />
+            <meshStandardMaterial color="#3f3a34" roughness={0.6} metalness={0.4} />
+          </mesh>
+          <mesh castShadow position={[0, 0.02, 0.28]}>
+            <boxGeometry args={[0.2, 0.22, 0.2]} />
+            <meshStandardMaterial color="#3f3a34" roughness={0.6} metalness={0.4} />
+          </mesh>
+          <mesh position={[0, -0.06, 0.28]}>
+            <boxGeometry args={[0.12, 0.1, 0.12]} />
+            <meshStandardMaterial color="#ffe0a3" emissive="#ffcf7a" emissiveIntensity={1.1} />
+          </mesh>
+        </group>
+      )}
+
+      {!KNOWN_PROP_KINDS.has(kind) && (
         <mesh castShadow receiveShadow position={[0, 0.4, 0]}>
           <boxGeometry args={[1, 0.8, 1]} />
           <meshStandardMaterial color="#c2b79b" roughness={0.9} />
         </mesh>
       )}
-    </group>
+    </>
   );
 }
 
@@ -2556,7 +3561,7 @@ function MonsterSlot(props: {
 
 const TRACER_POOL_SIZE = 28;
 const SPARK_POOL_SIZE = 16;
-const DECAL_POOL_SIZE = 36;
+const DECAL_POOL_SIZE = 64;
 const SHELL_POOL_SIZE = 20;
 const SPARK_PARTICLES = 14;
 const TRACER_LIFE_MS = 200;
@@ -2589,9 +3594,12 @@ interface SparkItem {
 
 interface DecalItem {
   mesh: THREE.Mesh;
-  material: THREE.MeshBasicMaterial;
+  /** 每种材质一份纹理，运行时根据 surfaceKind 切换 */
+  materials: Record<string, THREE.MeshBasicMaterial>;
   startAt: number;
   active: boolean;
+  /** 当前贴花的旋转角（绕法线），用于随机化 */
+  rotationAngle: number;
 }
 
 interface ShellItem {
@@ -2613,6 +3621,10 @@ function Effect(props: {
   const effectsGroup = useRef<THREE.Group>(null);
   const camera = useThree((state) => state.camera);
   const muzzleWorld = useRef(new THREE.Vector3());
+  /** 弹孔默认朝向 +Z（CircleGeometry 默认面朝 +Z） */
+  const DEFAULT_DECAL_FORWARD = useRef(new THREE.Vector3(0, 0, 1));
+  /** 帧内复用的临时向量，避免每帧 new */
+  const tempVec3 = useRef(new THREE.Vector3());
   const pools = useRef<{
     tracers: TracerItem[];
     sparks: SparkItem[];
@@ -2721,24 +3733,32 @@ function Effect(props: {
       sparks.push({ points, positions, velocities, material, startAt: 0, active: false });
     }
 
-    const decalGeo = new THREE.CircleGeometry(0.1, 8);
+    const decalGeo = new THREE.CircleGeometry(0.15, 16);
     disposables.push(decalGeo);
-    const decals: DecalItem[] = [];
-    for (let index = 0; index < DECAL_POOL_SIZE; index += 1) {
-      const material = new THREE.MeshBasicMaterial({
-        color: "#14161a",
+    // 为每种 surfaceKind 生成纹理 + 材质，运行时切换
+    const decalSurfaces: Record<string, THREE.MeshBasicMaterial> = {};
+    const SURFACE_KEYS = ["concrete", "wood", "metal", "grass", "fabric", "plastic", "stone"] as const;
+    for (const key of SURFACE_KEYS) {
+      const tex = decalTexture(key);
+      decalSurfaces[key] = new THREE.MeshBasicMaterial({
+        map: tex ?? undefined,
         transparent: true,
-        opacity: 0.8,
+        opacity: 1,
         depthWrite: false,
         polygonOffset: true,
         polygonOffsetFactor: -2,
+        polygonOffsetUnits: -1,
+        side: THREE.DoubleSide,
       });
-      const mesh = new THREE.Mesh(decalGeo, material);
+      disposables.push(decalSurfaces[key]);
+    }
+    const decals: DecalItem[] = [];
+    for (let index = 0; index < DECAL_POOL_SIZE; index += 1) {
+      const mesh = new THREE.Mesh(decalGeo, decalSurfaces.concrete);
       mesh.visible = false;
       group.add(mesh);
       created.push(mesh);
-      disposables.push(material);
-      decals.push({ mesh, material, startAt: 0, active: false });
+      decals.push({ mesh, materials: decalSurfaces, startAt: 0, active: false, rotationAngle: 0 });
     }
 
     const shellGeo = new THREE.BoxGeometry(0.03, 0.03, 0.07);
@@ -2835,14 +3855,31 @@ function Effect(props: {
       item.startAt = now;
       item.active = true;
 
-      // 命中场景 → 弹孔（近似：低于建筑高度的落点才贴弹孔，避免贴到天空）
-      if (shot.impact && shot.to.y < 9 && pool.decals.length > 0) {
+      // 命中场景 → 弹孔（优先用服务端返回的法线，没有则跳过）
+      if (shot.impact && shot.hitNormal && pool.decals.length > 0) {
         const decal = pool.decals[cursor.current.decal % pool.decals.length]!;
         cursor.current.decal += 1;
-        decal.mesh.position.set(shot.to.x, shot.to.y, shot.to.z);
-        decal.mesh.scale.setScalar(0.7 + Math.random() * 0.6);
+        // 切材质：优先用服务端返回的 surface，fallback concrete
+        const surface = shot.hitSurface ?? "concrete";
+        const material = decal.materials[surface] ?? decal.materials.concrete;
+        if (decal.mesh.material !== material) decal.mesh.material = material!;
+        // 位置 + 微偏移（避免整齐）
+        decal.mesh.position.set(
+          shot.to.x + (Math.random() - 0.5) * 0.03,
+          shot.to.y + (Math.random() - 0.5) * 0.03,
+          shot.to.z + (Math.random() - 0.5) * 0.03,
+        );
+        // 法线 → 贴花朝向（setFromUnitVectors 默认 +Z 方向旋转到法线方向）
+        const n = shot.hitNormal;
+        const normalVec = tempVec3.current.set(n.x, n.y, n.z);
+        decal.mesh.quaternion.setFromUnitVectors(DEFAULT_DECAL_FORWARD.current, normalVec);
+        // 绕法线随机旋转（让弹孔不整齐）
+        decal.rotationAngle = Math.random() * Math.PI * 2;
+        decal.mesh.rotateOnAxis(normalVec, decal.rotationAngle);
+        // 尺寸随机
+        const scale = 0.6 + Math.random() * 0.7;
+        decal.mesh.scale.setScalar(scale);
         decal.mesh.visible = true;
-        decal.material.opacity = 0.8;
         decal.startAt = now;
         decal.active = true;
       }
@@ -2946,10 +3983,12 @@ function Effect(props: {
         decal.mesh.visible = false;
         continue;
       }
-      // 面向相机的薄片，避免缺少表面法线时出现黑边
-      decal.mesh.quaternion.copy(camera.quaternion);
+      // 淡出：最后 900ms 线性衰减
+      const mat = decal.mesh.material as THREE.MeshBasicMaterial;
       if (age > DECAL_LIFE_MS - 900) {
-        decal.material.opacity = 0.8 * (1 - (age - (DECAL_LIFE_MS - 900)) / 900);
+        mat.opacity = 1 * (1 - (age - (DECAL_LIFE_MS - 900)) / 900);
+      } else {
+        mat.opacity = 1;
       }
     }
 

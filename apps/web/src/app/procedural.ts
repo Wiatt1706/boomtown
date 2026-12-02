@@ -198,8 +198,33 @@ export function cloudTexture(): THREE.CanvasTexture | null {
   });
 }
 
-export interface ScatterPoint {
-  x: number;
+/**
+ * 近白颗粒贴图：作为 map 与调色板颜色相乘，给墙面/屋顶加细微颗粒与雨渍，
+ * 避免大面积纯色带来的"塑料块"感。颜色保持接近白色，不改变原调色板。
+ */
+export function grainTexture(): THREE.CanvasTexture | null {
+  return makeTexture("grain", 128, 311, (ctx, size, random) => {
+    ctx.fillStyle = "#fbfaf7";
+    ctx.fillRect(0, 0, size, size);
+    for (let index = 0; index < 2600; index += 1) {
+      const value = 214 + Math.floor(random() * 40);
+      ctx.fillStyle = `rgba(${value},${value},${value},0.55)`;
+      ctx.fillRect(random() * size, random() * size, 1.7, 1.7);
+    }
+    // 极淡的竖向水痕，只做质感点缀，不能形成明显条纹
+    for (let index = 0; index < 5; index += 1) {
+      const x = random() * size;
+      const startY = random() * size * 0.6;
+      const gradient = ctx.createLinearGradient(0, startY, 0, size);
+      gradient.addColorStop(0, "rgba(198,194,184,0)");
+      gradient.addColorStop(1, "rgba(198,194,184,0.07)");
+      ctx.fillStyle = gradient;
+      ctx.fillRect(x, startY, 1.2, size - startY);
+    }
+  });
+}
+
+export interface ScatterPoint {  x: number;
   z: number;
   scale: number;
   rotation: number;
@@ -235,4 +260,331 @@ export function scatterPoints(
     });
   }
   return points;
+}
+
+/* ------------------------------------------------------------------ */
+/* 店面招牌 / 雨棚条纹：给建筑增加「生活化」细节                        */
+/* ------------------------------------------------------------------ */
+
+const signCache = new Map<string, THREE.CanvasTexture>();
+
+/** 店面招牌：木牌底色 + 深色描边 + 居中文字。 */
+export function signTexture(
+  text: string,
+  background = "#f7e6c4",
+  ink = "#4a3625",
+): THREE.CanvasTexture | null {
+  const key = `sign:${text}:${background}:${ink}`;
+  const cached = signCache.get(key);
+  if (cached) return cached;
+  if (typeof document === "undefined") return null;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 160;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.strokeStyle = "rgba(60,45,32,0.55)";
+    ctx.lineWidth = 10;
+    ctx.strokeRect(5, 5, canvas.width - 10, canvas.height - 10);
+    ctx.fillStyle = ink;
+    ctx.font = "bold 84px Georgia, 'Times New Roman', serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 4);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.anisotropy = 4;
+    signCache.set(key, texture);
+    return texture;
+  } catch {
+    return null;
+  }
+}
+
+/** 雨棚条纹：两种颜色交替的竖条，配合前后翻边做出布棚质感。 */
+export function awningTexture(colorA: string, colorB: string): THREE.CanvasTexture | null {
+  return makeTexture(`awning-${colorA}-${colorB}`, 128, 307, (ctx, size) => {
+    const stripes = 8;
+    const width = size / stripes;
+    for (let index = 0; index < stripes; index += 1) {
+      ctx.fillStyle = index % 2 === 0 ? colorA : colorB;
+      ctx.fillRect(index * width, 0, width, size);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.08)";
+    for (let index = 0; index < stripes; index += 2) {
+      ctx.fillRect(index * width, 0, 1.5, size);
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* 程序化地表：参考「几猫」单文件里的 FBM 噪声分层做法                   */
+/* —— 用世界坐标驱动色斑 / 道路磨损 / 草地过渡，避免贴图接缝            */
+/* ------------------------------------------------------------------ */
+
+const TERRAIN_NOISE_GLSL = /* glsl */ `
+  float btHash(vec2 p) {
+    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+  }
+  float btNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(btHash(i), btHash(i + vec2(1.0, 0.0)), u.x),
+      mix(btHash(i + vec2(0.0, 1.0)), btHash(i + vec2(1.0, 1.0)), u.x),
+      u.y
+    );
+  }
+  float btFbm(vec2 p) {
+    float value = 0.0;
+    float amplitude = 0.5;
+    for (int i = 0; i < 5; i++) {
+      value += amplitude * btNoise(p);
+      p *= 2.03;
+      amplitude *= 0.5;
+    }
+    return value;
+  }
+`;
+
+/**
+ * 地表材质：草地 / 泥土 / 铺装的 FBM 分层。
+ * 用 onBeforeCompile 注入到 MeshStandardMaterial，保留原本的光照与阴影，
+ * 同时避免额外贴图与一次全屏 shader 的重写。
+ */
+export function createTerrainMaterial(): THREE.MeshStandardMaterial {
+  const material = new THREE.MeshStandardMaterial({
+    color: "#ffffff",
+    roughness: 0.95,
+    metalness: 0,
+  });
+
+  material.onBeforeCompile = (shader) => {
+    shader.vertexShader = `varying vec2 vTerrainXZ;\n${shader.vertexShader}`.replace(
+      "#include <begin_vertex>",
+      `#include <begin_vertex>
+       vTerrainXZ = (modelMatrix * vec4(position, 1.0)).xz;`,
+    );
+
+    shader.fragmentShader = `varying vec2 vTerrainXZ;\n${TERRAIN_NOISE_GLSL}\n${shader.fragmentShader}`.replace(
+      "#include <map_fragment>",
+      `#include <map_fragment>
+       vec2 wp = vTerrainXZ;
+       float warp = btFbm(wp * 0.055) - 0.5;
+       vec2 q = wp + vec2(warp, -warp) * 4.0;
+       float n1 = btFbm(q * 0.09);
+       float n2 = btFbm(q * 0.42);
+
+       vec3 grass = mix(vec3(0.20, 0.27, 0.13), vec3(0.31, 0.38, 0.19), smoothstep(0.30, 0.80, n1));
+       grass = mix(grass, vec3(0.38, 0.33, 0.20), smoothstep(0.62, 0.84, btFbm(q * 0.13)));
+       vec3 soil = mix(vec3(0.30, 0.23, 0.15), vec3(0.40, 0.32, 0.21), n2);
+       vec3 stone = mix(vec3(0.42, 0.37, 0.28), vec3(0.54, 0.48, 0.37), n2);
+
+       float roadWidth = 3.4 + (n1 - 0.5) * 1.4;
+       float roadX = 1.0 - smoothstep(roadWidth - 0.6, roadWidth + 0.7, abs(wp.x));
+       float roadZ = 1.0 - smoothstep(roadWidth - 0.6, roadWidth + 0.7, abs(wp.y));
+       float road = max(roadX, roadZ) * smoothstep(0.18, 0.52, n1 + 0.12);
+       // 环城土路：半径 26m，把两侧商业街与住宅区的门口连成一圈
+       float ring = 1.0 - smoothstep(1.3, 2.6, abs(length(wp) - 26.0));
+       ring *= 0.72 + 0.28 * smoothstep(0.1, 0.5, n2);
+       float plaza = 1.0 - smoothstep(12.5, 14.2, length(wp));
+
+       vec3 color = mix(grass, soil, smoothstep(0.55, 0.78, n1));
+       color = mix(color, stone, plaza * 0.92);
+       color = mix(color, stone * 0.96, road * 0.85);
+       color = mix(color, mix(soil, stone, 0.35), ring * 0.8);
+       color *= 0.82 + 0.36 * n2;
+       color *= 1.0 - 0.10 * smoothstep(32.0, 48.0, length(wp));
+       diffuseColor.rgb *= color;`,
+    );
+  };
+
+  return material;
+}
+
+/* ------------------------------------------------------------------ */
+/* 弹孔贴花纹理：按材质类型生成不同风格                                  */
+/* ------------------------------------------------------------------ */
+
+/** 弹孔贴花样式 key */
+export type DecalSurface = "concrete" | "wood" | "metal" | "grass" | "fabric" | "plastic" | "stone";
+
+/**
+ * 程序化弹孔贴花纹理：每种材质不同风格。
+ * - concrete: 中央深色圆形 + 放射状裂纹 + 随机小碎片
+ * - wood: 木纹碎裂形状 + 斜向纹理
+ * - metal: 金属表面灼烧 + 弹孔 + 火花痕迹
+ * - grass: 泥土飞溅 + 圆形弹孔
+ * - fabric: 纤维撕裂 + 边缘毛边
+ */
+export function decalTexture(surface: DecalSurface): THREE.CanvasTexture | null {
+  const key = `decal-${surface}`;
+  if (textureCache.has(key)) return textureCache.get(key)!;
+  return makeTexture(key, 256, 211 + surface.length, (ctx, size, random) => {
+    ctx.clearRect(0, 0, size, size);
+    const cx = size / 2;
+    const cy = size / 2;
+
+    switch (surface) {
+      case "concrete": {
+        // 中央深色弹孔
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, size * 0.4);
+        grad.addColorStop(0, "rgba(12,14,18,0.95)");
+        grad.addColorStop(0.4, "rgba(24,28,34,0.85)");
+        grad.addColorStop(0.7, "rgba(36,40,46,0.45)");
+        grad.addColorStop(1, "rgba(60,65,72,0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+        // 放射裂纹
+        ctx.strokeStyle = "rgba(40,44,50,0.6)";
+        ctx.lineWidth = 1.2;
+        const cracks = 5 + Math.floor(random() * 4);
+        for (let i = 0; i < cracks; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const len = size * (0.15 + random() * 0.25);
+          ctx.beginPath();
+          ctx.moveTo(cx + Math.cos(angle) * 6, cy + Math.sin(angle) * 6);
+          ctx.lineTo(cx + Math.cos(angle) * len, cy + Math.sin(angle) * len);
+          ctx.stroke();
+        }
+        // 小碎片
+        for (let i = 0; i < 12; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const dist = size * (0.1 + random() * 0.35);
+          const s = 2 + random() * 4;
+          ctx.fillStyle = `rgba(80,75,65,${0.3 + random() * 0.4})`;
+          ctx.fillRect(cx + Math.cos(angle) * dist - s / 2, cy + Math.sin(angle) * dist - s / 2, s, s);
+        }
+        break;
+      }
+      case "wood": {
+        // 木纹撕裂
+        ctx.fillStyle = "rgba(15,10,5,0.85)";
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, size * 0.15, size * 0.22, random() * 0.6, 0, Math.PI * 2);
+        ctx.fill();
+        // 斜向木纤维
+        ctx.strokeStyle = "rgba(30,20,10,0.55)";
+        ctx.lineWidth = 1;
+        for (let i = 0; i < 8; i += 1) {
+          const y = cy - size * 0.3 + i * size * 0.08 + random() * 3;
+          const xoff = random() * 6 - 3;
+          ctx.beginPath();
+          ctx.moveTo(cx - size * 0.4 + xoff, y);
+          ctx.lineTo(cx + size * 0.4 + xoff, y + (random() - 0.5) * 4);
+          ctx.stroke();
+        }
+        // 周围飞溅
+        for (let i = 0; i < 8; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const dist = size * (0.15 + random() * 0.3);
+          ctx.fillStyle = `rgba(50,35,20,${0.3 + random() * 0.4})`;
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(angle) * dist, cy + Math.sin(angle) * dist, 1 + random() * 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case "metal": {
+        // 金属灼烧 + 弹孔
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, size * 0.5);
+        grad.addColorStop(0, "rgba(5,5,8,1)");
+        grad.addColorStop(0.25, "rgba(20,15,12,0.9)");
+        grad.addColorStop(0.5, "rgba(50,40,30,0.5)");
+        grad.addColorStop(0.8, "rgba(100,80,50,0.2)");
+        grad.addColorStop(1, "rgba(150,130,80,0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * 0.5, 0, Math.PI * 2);
+        ctx.fill();
+        // 明亮火花残留
+        for (let i = 0; i < 6; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const dist = size * (0.1 + random() * 0.25);
+          const r = 1 + random() * 2;
+          ctx.fillStyle = `rgba(255,${180 + random() * 50},${80 + random() * 60},${0.5 + random() * 0.4})`;
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(angle) * dist, cy + Math.sin(angle) * dist, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case "grass": {
+        // 泥土飞溅
+        ctx.fillStyle = "rgba(30,25,15,0.8)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * 0.12, 0, Math.PI * 2);
+        ctx.fill();
+        for (let i = 0; i < 15; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const dist = size * (0.08 + random() * 0.3);
+          ctx.fillStyle = `rgba(${60 + random() * 30},${45 + random() * 20},${25 + random() * 15},${0.5 + random() * 0.4})`;
+          ctx.beginPath();
+          ctx.arc(cx + Math.cos(angle) * dist, cy + Math.sin(angle) * dist, 1.5 + random() * 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        break;
+      }
+      case "fabric": {
+        ctx.strokeStyle = "rgba(20,10,15,0.85)";
+        ctx.lineWidth = 1.5;
+        // 撕裂线
+        const baseAngle = random() * Math.PI;
+        ctx.beginPath();
+        for (let step = 0; step <= 8; step += 1) {
+          const t = step / 8;
+          const px = cx + Math.cos(baseAngle) * (t - 0.5) * size * 0.7 + (random() - 0.5) * 4;
+          const py = cy + Math.sin(baseAngle) * (t - 0.5) * size * 0.7 + (random() - 0.5) * 4;
+          if (step === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        break;
+      }
+      case "plastic": {
+        ctx.fillStyle = "rgba(15,12,18,0.8)";
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * 0.1, 0, Math.PI * 2);
+        ctx.fill();
+        // 光滑边缘的熔融痕迹
+        ctx.strokeStyle = "rgba(40,30,50,0.5)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * (0.12 + random() * 0.08), 0, Math.PI * 2);
+        ctx.stroke();
+        break;
+      }
+      case "stone": {
+        const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, size * 0.45);
+        grad.addColorStop(0, "rgba(18,16,14,0.9)");
+        grad.addColorStop(0.5, "rgba(40,38,32,0.5)");
+        grad.addColorStop(1, "rgba(70,65,55,0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, size * 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        // 锐利碎片
+        for (let i = 0; i < 10; i += 1) {
+          const angle = random() * Math.PI * 2;
+          const dist = size * (0.12 + random() * 0.3);
+          const px = cx + Math.cos(angle) * dist;
+          const py = cy + Math.sin(angle) * dist;
+          ctx.fillStyle = `rgba(${120 + random() * 40},${115 + random() * 30},${100 + random() * 25},${0.3 + random() * 0.4})`;
+          ctx.beginPath();
+          ctx.moveTo(px, py - 3);
+          ctx.lineTo(px + 3, py + 2);
+          ctx.lineTo(px - 2, py + 3);
+          ctx.closePath();
+          ctx.fill();
+        }
+        break;
+      }
+    }
+  });
+  return textureCache.get(key) ?? null;
 }

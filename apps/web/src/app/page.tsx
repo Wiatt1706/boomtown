@@ -146,6 +146,8 @@ export default function Home() {
   const network = useRef<GameNetwork | null>(null);
   const look = useRef<LookState>({ yaw: 0, pitch: 0, ads: false });
   const localPosition = useRef<Vec3 | null>(null);
+  /** 最近一条带移动的输入序号：渲染层据此等待服务端 ack 后再做停止校正 */
+  const inputTrack = useRef({ lastMoveSequence: 0 });
   const shotId = useRef(0);
   const stompId = useRef(0);
   const breathId = useRef(0);
@@ -206,6 +208,7 @@ export default function Home() {
   const [banner, setBanner] = useState<BannerState | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sceneReady, setSceneReady] = useState(false);
+  const [renderEnabled, setRenderEnabled] = useState(true);
   const [snapshotReady, setSnapshotReady] = useState(false);
   const snapshotReadyRef = useRef(false);
   const [loadingDone, setLoadingDone] = useState(false);
@@ -436,6 +439,8 @@ export default function Home() {
               weapon: event.weapon,
               impact: !event.hitPlayerId,
               local: isLocalShooter,
+              hitNormal: event.hitNormal,
+              hitSurface: event.hitSurface,
             },
           ];
           if (event.hitPlayerId) {
@@ -455,6 +460,8 @@ export default function Home() {
               weapon: event.weapon,
               impact: !event.hitPlayerId,
               local: isLocalShooter,
+              hitNormal: event.hitNormal,
+              hitSurface: event.hitSurface,
             },
           ]);
 
@@ -583,6 +590,7 @@ export default function Home() {
       },
       look,
       localPosition,
+      inputTrack,
     );
     network.current = client;
     client.start();
@@ -729,6 +737,15 @@ export default function Home() {
     return () => window.clearTimeout(timer);
   }, []);
 
+  // ?render=0：弱网验收用，跳过 3D 渲染只保留网络与 HUD。
+  // 软件渲染（swiftshader）下两个 WebGL 标签会把主线程占满，定时器漂移到数百毫秒，
+  // 那样测到的是本机渲染饱和，不是网络行为。
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("render") !== "0") return;
+    setRenderEnabled(false);
+    setSceneReady(true);
+  }, []);
+
   useEffect(() => {
     if (loadingHidden) return;
     const timer = window.setInterval(
@@ -740,13 +757,16 @@ export default function Home() {
 
   return (
     <main className="game-shell">
-      <GameScene
-        sceneStateRef={sceneStateRef}
-        look={look}
-        keys={network.current?.keys ?? new Set<string>()}
-        onSceneReady={handleSceneReady}
-        onSceneError={handleSceneError}
-      />
+      {renderEnabled && (
+        <GameScene
+          sceneStateRef={sceneStateRef}
+          look={look}
+          keys={network.current?.keys ?? new Set<string>()}
+          inputTrack={inputTrack}
+          onSceneReady={handleSceneReady}
+          onSceneError={handleSceneError}
+        />
+      )}
 
       <Compass sceneStateRef={sceneStateRef} look={look} />
 

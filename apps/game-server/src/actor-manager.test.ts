@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { INPUT_BUTTON } from "@boomtown/shared";
 import type { ClientEvent } from "@boomtown/shared";
-import { ActorManager, MOVEMENT, balanceForGuards, rayWallDistance } from "./actor-manager.js";
+import { INPUT_BUTTON } from "@boomtown/shared";
+import {
+  TOWN_SQUARE,
+  WORLD_SOLIDS,
+  WORLD_WALKABLES,
+  buildBuildingWalls,
+  getBuildingBounds,
+} from "@boomtown/world";
+import { ActorManager, MOVEMENT, balanceForGuards, rayWallDistance, rayWallHit } from "./actor-manager.js";
 import { PermanentRoom } from "./room.js";
 import { DEFAULT_COMBAT } from "./content.js";
 import type { CombatConfig } from "./content.js";
@@ -92,40 +99,59 @@ test("Shift 仅提高守卫速度，输入超时后立即停止", () => {
 test("地图边界与建筑碰撞由服务端阻止", () => {
   const { room, actors, playerId } = setup();
   let sequence = 0;
-  // 先向西走到 x=-14 的空旷车道，绕开中央喷泉，再向南直到地图边界
+  // 先向西走到 x=-14 的空旷车道，绕开中央喷泉，再向北直到地图边界
   for (let frame = 0; frame < 70; frame += 1) {
     actors.applyInput(playerId, input(++sequence, { x: -1, z: 0 }), frame * 34);
     actors.tick(room.getSnapshot(), frame * 34);
   }
-  for (let frame = 70; frame < 570; frame += 1) {
+  for (let frame = 70; frame < 620; frame += 1) {
     actors.applyInput(playerId, input(++sequence, { x: 0, z: -1 }), frame * 34);
     actors.tick(room.getSnapshot(), frame * 34);
   }
   const atBoundary = actorOf(actors);
-  closeTo(atBoundary.position.z, -40 + MOVEMENT.GUARD_RADIUS_M);
+  closeTo(atBoundary.position.z, -TOWN_SQUARE.world.area.depth / 2 + MOVEMENT.GUARD_RADIUS_M);
   assert.equal(atBoundary.velocity.z, 0);
+});
 
-  const buildingSetup = setup("a-first");
-  // 第二名玩家使用 guard2 出生点，便于接近面包店侧面。
-  buildingSetup.room.join("builder", 0);
-  buildingSetup.actors.sync(
-    buildingSetup.room.getSnapshot(),
-    buildingSetup.room.drainEvents(),
-  );
-  const builder = "builder";
-  for (let frame = 0; frame < 80; frame += 1) {
-    buildingSetup.actors.applyInput(builder, input(++sequence, { x: 0, z: -1 }), frame * 34);
-    buildingSetup.actors.tick(buildingSetup.room.getSnapshot(), frame * 34);
-  }
-  assert.ok(actorOf(buildingSetup.actors, builder).position.z <= 6.5);
-  for (let frame = 80; frame < 130; frame += 1) {
-    buildingSetup.actors.applyInput(builder, input(++sequence, { x: -1, z: 0 }), frame * 34);
-    buildingSetup.actors.tick(buildingSetup.room.getSnapshot(), frame * 34);
-  }
-  const atWall = actorOf(buildingSetup.actors, builder).position;
-  assert.ok(atWall.x >= -20 + MOVEMENT.GUARD_RADIUS_M - 0.2);
-  assert.ok(atWall.x < -19);
-  assert.ok(atWall.z < 6.55);
+test("门口可以走进室内，门侧墙段仍然阻挡", () => {
+  const { room, actors, playerId } = setup("door-walker");
+  const walker = "door-walker";
+  const step = (move: { x: number; z: number }, frames: number, from: number) => {
+    let frame = from;
+    for (let index = 0; index < frames; index += 1, frame += 1) {
+      actors.applyInput(walker, input(frame + 1, move), frame * 34);
+      actors.tick(room.getSnapshot(), frame * 34);
+    }
+    return frame;
+  };
+
+  // spawn(0,24) → 西行到 x≈-22 → 北行到 z=-19（门洞北侧墙面前）
+  let frame = step({ x: -1, z: 0 }, 110, 0);
+  frame = step({ x: 0, z: -1 }, 215, frame);
+  frame = step({ x: -1, z: 0 }, 60, frame);
+  const atWall = actorOf(actors, walker).position;
+  assert.ok(atWall.x >= -33.5 && atWall.x <= -33.2, `应贴住面包店东墙，x=${atWall.x}`);
+
+  // 退开一点，沿墙走到门洞中心 z=-14，再向西——应穿门进入室内
+  frame = step({ x: 1, z: 0 }, 6, frame);
+  frame = step({ x: 0, z: 1 }, 25, frame);
+  frame = step({ x: -1, z: 0 }, 70, frame);
+  const inside = actorOf(actors, walker).position;
+  assert.ok(inside.x < -40, `应从门口进入室内，x=${inside.x}`);
+  assert.ok(inside.x > -45.9, `不应穿过室内西墙，x=${inside.x}`);
+  assert.equal(playerId, "door-walker");
+});
+
+test("门楣挡子弹，门口贴地可通行", () => {
+  // 面包店门洞：z ∈ [-14.9, -13.1]，高 2.4，墙厚 0.4（x ∈ [-34, -33.6]）
+  const through = rayWallHit({ x: -30, y: 1.4, z: -14 }, { x: -1, y: 0, z: 0 }, 40);
+  assert.ok(through, "门口应有命中（室内西墙）");
+  assert.ok(through.parentId === "b_bakery", `门口不应被外墙挡住：${through.parentId}`);
+
+  const lintel = rayWallHit({ x: -30, y: 3.0, z: -14 }, { x: -1, y: 0, z: 0 }, 40);
+  assert.ok(lintel, "门楣应挡住高处子弹");
+  assert.equal(lintel.parentId, "b_bakery_lintel");
+  assert.ok(lintel.point.x > -34.2 && lintel.point.x < -33.4, `门楣命中 x=${lintel.point.x}`);
 });
 
 test("道具碰撞由服务端阻止：中央喷泉不可穿过", () => {
@@ -180,7 +206,7 @@ test("回合开始按新角色重置出生点和 HP，并按地图配置生成�
   const boss = actorOf(actors, "a");
   const guard = actorOf(actors, "b");
   assert.equal(snapshot.bossId, "a");
-  assert.deepEqual(boss.position, { x: 0, y: 0, z: -22 });
+  assert.deepEqual(boss.position, TOWN_SQUARE.gameLayer.bossNest.position);
   assert.deepEqual(guard.position, { x: 0, y: 0, z: 24 });
   assert.equal(boss.hp, Math.round(DEFAULT_COMBAT.bossHp * balanceForGuards(1).hpFactor));
   assert.equal(guard.hp, 100);
@@ -188,7 +214,11 @@ test("回合开始按新角色重置出生点和 HP，并按地图配置生成�
   const all = actors.getSnapshot();
   assert.equal(all.filter((actor) => actor.kind === "player").length, 2);
   const monsters = all.filter((actor) => actor.kind === "monster");
-  assert.equal(monsters.length, 6);
+  const expectedMonsters = TOWN_SQUARE.gameLayer.spawners.reduce(
+    (total, spawner) => total + spawner.count,
+    0,
+  );
+  assert.equal(monsters.length, expectedMonsters);
   assert.ok(monsters.every((monster) => monster.maxHp > 0 && monster.hp === monster.maxHp));
 });
 
@@ -256,12 +286,13 @@ test("换弹期间不能射击，完成后按备弹补满弹匣", () => {
 });
 
 test("建筑遮挡射击与高于屋顶的弹道由服务端判定", () => {
+  // 钟楼前墙在 z=-30、高 16m；x=4 处不是门洞
   assert.equal(
-    rayWallDistance({ x: 0, y: 1.6, z: -8 }, { x: -1, y: 0, z: 0 }, 60),
-    20,
+    rayWallDistance({ x: 4, y: 1.6, z: -20 }, { x: 0, y: 0, z: -1 }, 60),
+    10,
   );
   assert.equal(
-    rayWallDistance({ x: 0, y: 10, z: -8 }, { x: -1, y: 0, z: 0 }, 60),
+    rayWallDistance({ x: 4, y: 20, z: -20 }, { x: 0, y: 0, z: -1 }, 60),
     null,
   );
 });
@@ -618,9 +649,13 @@ test("守卫射击可击杀小怪，小怪按复活冷却重新出现", () => {
 
 test("非战斗阶段清空小怪，避免下回合残留", () => {
   const { room, actors } = createFight();
+  const expectedMonsters = TOWN_SQUARE.gameLayer.spawners.reduce(
+    (total, spawner) => total + spawner.count,
+    0,
+  );
   assert.equal(
     actors.getSnapshot().filter((actor) => actor.kind === "monster").length,
-    6,
+    expectedMonsters,
   );
 
   actors.sync(room.getSnapshot(), [
@@ -637,4 +672,77 @@ test("非战斗阶段清空小怪，避免下回合残留", () => {
     0,
   );
 });
+
+test("跳跃由服务端权威积分：最高点接近 MAX_JUMP_HEIGHT_M 并落回地面", () => {
+  const { room, actors, playerId } = setup();
+  assert.equal(
+    actors.applyInput(playerId, input(1, { x: 0, z: 0 }, INPUT_BUTTON.JUMP), 0),
+    true,
+  );
+
+  let apex = 0;
+  for (let tick = 0; tick < 40; tick += 1) {
+    actors.tick(room.getSnapshot(), 0);
+    apex = Math.max(apex, actorOf(actors).position.y);
+  }
+
+  assert.ok(apex > MOVEMENT.MAX_JUMP_HEIGHT_M * 0.9, `跳跃最高点过低：${apex}`);
+  assert.ok(apex <= MOVEMENT.MAX_JUMP_HEIGHT_M + 0.05, `跳跃高度超上限：${apex}`);
+  closeTo(actorOf(actors).position.y, 0, 1e-6);
+});
+
+test("长按跳跃只起跳一次：落地后保持在地面", () => {
+  const { room, actors, playerId } = setup();
+  actors.applyInput(playerId, input(1, { x: 0, z: 0 }, INPUT_BUTTON.JUMP), 0);
+
+  // 先跳完一轮（约 20 tick 落地）
+  for (let tick = 0; tick < 40; tick += 1) actors.tick(room.getSnapshot(), 0);
+  closeTo(actorOf(actors).position.y, 0, 1e-6);
+
+  // 仍按住跳跃键，不应再次起跳
+  for (let tick = 0; tick < 10; tick += 1) {
+    actors.tick(room.getSnapshot(), 0);
+    closeTo(actorOf(actors).position.y, 0, 1e-6);
+  }
+});
+
+test("实心装饰建筑不生成墙段，碰撞为整块且屋顶可站立", () => {
+  const stall = TOWN_SQUARE.world.buildings.find((building) => building.id === "b_stall_a");
+  assert.ok(stall);
+  assert.equal(stall.solid, true);
+  assert.equal(buildBuildingWalls(stall).length, 0);
+
+  const bounds = getBuildingBounds(stall);
+  const body = WORLD_SOLIDS.find(
+    (box) =>
+      box.minX === bounds.minX &&
+      box.maxX === bounds.maxX &&
+      box.minZ === bounds.minZ &&
+      box.maxZ === bounds.maxZ,
+  );
+  assert.ok(body, "实心建筑应有整块 footprint 碰撞");
+  closeTo(body.height, stall.levels * stall.floorHeight);
+
+  const roof = WORLD_WALKABLES.filter((box) => box.parentId === "b_stall_a_roof");
+  assert.equal(roof.length, 1);
+  closeTo(roof[0]!.topY, stall.levels * stall.floorHeight);
+});
+
+test("窗户真正开洞：窗台挡人、窗楣挡子弹，洞口高度与数据一致", () => {
+  const bakery = TOWN_SQUARE.world.buildings.find((building) => building.id === "b_bakery");
+  assert.ok(bakery);
+  const segments = buildBuildingWalls(bakery).filter(
+    (wall) => wall.openingId === "w_bakery_r1",
+  );
+  const sill = segments.find((wall) => !wall.lintel);
+  const lintel = segments.find((wall) => wall.lintel);
+  assert.ok(sill, "窗下应有窗台墙段");
+  assert.ok(lintel, "窗上应有窗楣");
+  closeTo(sill.bottomY, 0);
+  closeTo(sill.topY, 1.2);
+  closeTo(lintel.bottomY, 1.2 + 1.5);
+  closeTo(lintel.topY, bakery.levels * bakery.floorHeight);
+});
+
+
 

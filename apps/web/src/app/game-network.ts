@@ -12,6 +12,13 @@ import {
 import type { ClientEvent, ServerEvent, Vec3 } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
 import { getSettings } from "./settings";
+import {
+  NetworkTelemetry,
+  clearNetDebug,
+  installNetDebug,
+  readNetConditions,
+  type NetDebugHandle,
+} from "./net-sim";
 
 export type ConnectionStatus = "connecting" | "connected" | "reconnecting" | "error";
 export type WelcomeEvent = Extract<ServerEvent, { type: "welcome" }>;
@@ -244,6 +251,11 @@ export class GameNetwork {
   private readonly callbacks: NetworkCallbacks;
   private readonly look: { current: LookState };
   private readonly position: { current: Vec3 | null };
+  /**
+   * 最近一条「带移动」输入的序号。渲染层用它判断服务端是否已经处理完
+   * 停止输入，避免拿落后的快照位置做减速校正（否则每次停步都会被拉回）。
+   */
+  private readonly inputTrack: { current: { lastMoveSequence: number } };
   private channel: ClientChannel | null = null;
   private playerId = "";
   private sessionToken = "";
@@ -273,15 +285,25 @@ export class GameNetwork {
   private padHandle: number | null = null;
   /** 环境信息只打印一次，便于在 dev 终端定位 WebRTC/WebGL 缺失 */
   private envLogged = false;
+  /** 弱网注入与网络遥测（?net= 开启注入，否则只统计） */
+  private readonly telemetry = new NetworkTelemetry(readNetConditions());
+  private pingHandle: number | null = null;
+  private readonly netDebug: NetDebugHandle = {
+    conditions: this.telemetry.conditions,
+    stats: () => this.telemetry.stats(),
+    reset: () => this.telemetry.reset(),
+  };
 
   constructor(
     callbacks: NetworkCallbacks,
     look: { current: LookState },
     position: { current: Vec3 | null },
+    inputTrack: { current: { lastMoveSequence: number } },
   ) {
     this.callbacks = callbacks;
     this.look = look;
     this.position = position;
+    this.inputTrack = inputTrack;
   }
 
   start(): void {
@@ -303,6 +325,11 @@ export class GameNetwork {
     document.addEventListener("pointerlockerror", this.onPointerLockError);
     this.inputHandle = window.setInterval(() => this.sendInput(), 1000 / PROTOCOL.TICK_RATE);
     this.padHandle = window.requestAnimationFrame(this.pollGamepad);
+    installNetDebug(this.netDebug);
+    // 只有开启弱网注入时才发 ping：用 pong 的往返时间验证注入是否生效。
+    if (this.telemetry.conditions.enabled) {
+      this.pingHandle = window.setInterval(() => this.sendPing(), 1000);
+    }
     this.connect();
   }
 
@@ -321,9 +348,12 @@ export class GameNetwork {
     if (this.inputHandle !== null) window.clearInterval(this.inputHandle);
     if (this.padHandle !== null) window.cancelAnimationFrame(this.padHandle);
     if (this.retryHandle !== null) window.clearTimeout(this.retryHandle);
+    if (this.pingHandle !== null) window.clearInterval(this.pingHandle);
+    clearNetDebug(this.netDebug);
     this.inputHandle = null;
     this.padHandle = null;
     this.retryHandle = null;
+    this.pingHandle = null;
     this.closeChannel(this.channel);
     this.channel = null;
   }
@@ -488,17 +518,39 @@ export class GameNetwork {
     if (!parsed.success) return;
     const event = parsed.data;
 
+    // 弱网注入：除 welcome/error 这类控制事件外，全部服务端事件延迟交付，
+    // 与真实链路一致（ping/pong 的 RTT 才会等于 2 × 单程延迟）。
+    if (event.type === "snapshot") this.telemetry.recordRawSnapshot();
+    const delayMs =
+      event.type === "welcome" || event.type === "error" ? 0 : this.telemetry.delayMs();
+    if (delayMs <= 0) {
+      this.handleServerEvent(event);
+      return;
+    }
+    const scheduledAt = performance.now();
+    window.setTimeout(() => {
+      if (this.disposed || !this.isCurrent(channel)) return;
+      this.telemetry.recordDelayLag(performance.now() - scheduledAt - delayMs);
+      this.handleServerEvent(event);
+    }, delayMs);
+  }
+
+  private handleServerEvent(event: ServerEvent): void {
     switch (event.type) {
       case "welcome":
         this.ready = true;
         this.sequence = 0;
+        this.inputTrack.current.lastMoveSequence = 0;
         this.reconnectToken = event.reconnectToken;
         sessionStorage.setItem(`${STORAGE_PREFIX}.reconnectToken`, event.reconnectToken);
         this.callbacks.onStatus("connected", "已连接 · 服务端权威同步");
         this.callbacks.onWelcome(event);
         break;
       case "snapshot":
-        this.callbacks.onSnapshot(event);
+        this.receiveSnapshot(event);
+        break;
+      case "pong":
+        this.telemetry.recordRtt(Date.now() - event.clientTimeMs);
         break;
       case "shot_fired":
         this.callbacks.onShot(event);
@@ -551,6 +603,58 @@ export class GameNetwork {
     }
   }
 
+  /**
+   * 下行弱网注入：快照按概率丢弃；延迟已在 onServerEvent 统一处理。
+   * 遥测记录的是「交付给渲染层」的快照，因此丢包与延迟都会体现在间隔分布里。
+   */
+  private receiveSnapshot(event: SnapshotEvent): void {
+    if (this.telemetry.shouldDrop()) {
+      this.telemetry.recordSnapshotDrop();
+      return;
+    }
+    this.deliverSnapshot(event);
+  }
+
+  private deliverSnapshot(event: SnapshotEvent): void {
+    if (this.disposed) return;
+    const own = event.actors.find(
+      (actor) => actor.playerId === this.playerId && actor.kind !== "monster",
+    );
+    const { stale } = this.telemetry.recordSnapshot({
+      serverTimeMs: event.serverTimeMs,
+      tick: event.tick,
+      ownSequence: own ? own.sequence : null,
+    });
+    // 乱序旧快照会把手感拽回过去，渲染层不收（HUD 侧还有一层同规则过滤）。
+    if (stale) return;
+    this.callbacks.onSnapshot(event);
+  }
+
+  private sendPing(): void {
+    if (!this.ready || !this.channel || this.disposed) return;
+    this.sendShaped(this.channel, { type: "ping", clientTimeMs: Date.now() });
+  }
+
+  /**
+   * 上行弱网注入：input / ping 这类不可靠事件按概率丢弃并延迟发出；
+   * 射击/切枪/技能/交互走 reliable 通道，不参与丢包。
+   */
+  private sendShaped(channel: ClientChannel, event: ClientEvent): void {
+    const dropped = this.telemetry.shouldDrop();
+    // 只统计 input 流；ping 只是延迟探针，不计入 30Hz 输入吞吐。
+    if (event.type === "input") this.telemetry.recordInput(dropped);
+    if (dropped) return;
+    const delayMs = this.telemetry.delayMs();
+    if (delayMs <= 0) {
+      channel.emit("client_event", JSON.stringify(event));
+      return;
+    }
+    window.setTimeout(() => {
+      if (this.disposed || !this.ready || this.channel !== channel) return;
+      channel.emit("client_event", JSON.stringify(event));
+    }, delayMs);
+  }
+
   private sendInput(): void {
     if (!this.ready || !this.channel || this.disposed) return;
     const clamp = (value: number) => Math.max(-1, Math.min(1, value));
@@ -571,6 +675,9 @@ export class GameNetwork {
       x: forward.x * forwardAmount + right.x * strafeAmount,
       z: forward.z * forwardAmount + right.z * strafeAmount,
     };
+    const hasMovement = Math.hypot(move.x, move.z) > 0.01;
+    const sequence = ++this.sequence;
+    if (hasMovement) this.inputTrack.current.lastMoveSequence = sequence;
     let buttons = this.firing || this.padFiring ? INPUT_BUTTON.FIRE : 0;
     if (this.keys.has("ShiftLeft") || this.keys.has("ShiftRight")) {
       buttons |= INPUT_BUTTON.SPRINT;
@@ -579,16 +686,18 @@ export class GameNetwork {
       buttons |= INPUT_BUTTON.RELOAD;
       this.pendingReload = false;
     }
+    // 跳跃改由服务端权威积分：按住 Space 时上送 JUMP 位，服务端做边沿检测。
+    if (this.keys.has("Space")) buttons |= INPUT_BUTTON.JUMP;
     const event: ClientEvent = {
       type: "input",
-      sequence: ++this.sequence,
+      sequence,
       clientTimeMs: Date.now(),
       move,
       yaw: this.look.current.yaw,
       pitch: this.look.current.pitch,
       buttons,
     };
-    this.channel.emit("client_event", JSON.stringify(event));
+    this.sendShaped(this.channel, event);
   }
 
   private sendSelectWeapon(weapon: "pistol" | "smg" | "rifle"): void {

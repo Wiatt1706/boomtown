@@ -73,6 +73,14 @@ export const MOVEMENT = {
   GUARD_RADIUS_M: 0.55,
   BOSS_RADIUS_M: 1.8,
   INPUT_TIMEOUT_MS: 250,
+  /** 起跳初速度（m/s），服务端与客户端预测共用，避免两份常量漂移。 */
+  JUMP_SPEED_MPS: 6,
+  /** 重力加速度（m/s²）。 */
+  GRAVITY_MPS2: 18,
+  /** 最大跳跃高度 = v²/2g ≈ 1.0m，场景跳板分级的依据。 */
+  MAX_JUMP_HEIGHT_M: (6 * 6) / (2 * 18),
+  /** 站立支撑判定容差：顶面高度与脚下 Y 差在此范围内视为"踩在上面"。 */
+  STAND_TOLERANCE_M: 0.12,
 } as const;
 
 /**

@@ -331,6 +331,10 @@ export const ShotFiredEventSchema = z.object({
   hitPlayerId: z.string().min(1).nullable(),
   damage: z.number().nonnegative(),
   atMs: z.number().int().nonnegative(),
+  /** 仅命中场景（hitPlayerId === null）且实际撞墙时返回：表面法线（世界坐标，单位向量） */
+  hitNormal: Vec3MessageSchema.optional(),
+  /** 命中的表面材质类型（用于客户端弹孔贴花样式） */
+  hitSurface: z.enum(["concrete", "wood", "metal", "grass", "fabric", "plastic", "stone"]).optional(),
 });
 
 /** AI 小怪近战命中守卫：服务端权威伤害，客户端只做反馈。 */

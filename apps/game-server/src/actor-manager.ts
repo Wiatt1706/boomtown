@@ -3,6 +3,7 @@ import {
   INPUT_BUTTON,
   INTERACT,
   MONSTER,
+  MOVEMENT,
   PROTOCOL,
   ROLE,
   ROOM_PHASE,
@@ -15,19 +16,12 @@ import type {
   Vec3,
   WeaponId,
 } from "@boomtown/shared";
-import { TOWN_SQUARE, WORLD_SOLIDS } from "@boomtown/world";
+import { TOWN_SQUARE, WORLD_COLLIDABLES, WORLD_SOLIDS, findStandableTopY, type CollisionBox, type SurfaceKind } from "@boomtown/world";
 import { DEFAULT_COMBAT, P0_WEAPON_IDS } from "./content.js";
 import type { BossPhaseConfig, CombatConfig } from "./content.js";
 
-export const MOVEMENT = {
-  GUARD_SPEED_MPS: 6,
-  BOSS_SPEED_MPS: 4.2,
-  SPRINT_MULTIPLIER: 1.4,
-  GUARD_RADIUS_M: 0.55,
-  BOSS_RADIUS_M: 1.8,
-  INPUT_TIMEOUT_MS: 250,
-} as const;
-// TODO: 服务端也用 shared 包的 MOVEMENT，消除双源；当前保留本文件定义避免破坏既有引用。
+/** 运动常量统一来自 shared 包，服务端与客户端预测共用同一份。 */
+export { MOVEMENT };
 
 export const COMBAT = {
   GUARD_MAX_HP: 100,
@@ -120,6 +114,12 @@ interface ActorState {
   burnDps: number;
   input: InputEvent | null;
   lastInputAtMs: number;
+  /** 垂直速度（m/s），服务端权威跳跃积分。 */
+  velY: number;
+  /** 是否站在地面或可站立顶面上。 */
+  grounded: boolean;
+  /** 上一 tick 是否按住跳跃键，用于边沿检测（防止长按连跳）。 */
+  jumpHeld: boolean;
 }
 
 /** 小怪状态机：巡逻 → 追击 → 攻击 → 返回。决策只在服务端 tick 内发生。 */
@@ -166,42 +166,124 @@ export interface CombatOutcome {
 
 const SOLID_BOXES: SolidBox[] = WORLD_SOLIDS;
 
-/** 二维射线与建筑/道具的最近命中距离；高于实体顶部的射击不被遮挡。 */
+/** 射线命中场景碰撞体的完整信息（精确表面 + 法线 + 材质）。 */
+export interface RayHit {
+  /** 沿射线的距离（t 值） */
+  distance: number;
+  /** 命中表面的单位外法线 */
+  normal: Vec3;
+  /** 命中的材质类型（用于客户端弹孔贴花样式） */
+  surfaceKind: SurfaceKind;
+  /** 命中的碰撞体分类 */
+  solidKind: string;
+  /** 命中的父实体 id */
+  parentId: string;
+  /** 精确命中点坐标 */
+  point: Vec3;
+  /** 命中的是顶面 / 侧面 / 底面 */
+  face: "top" | "side" | "bottom";
+  /** 命中的具体碰撞体（调试用） */
+  box: CollisionBox;
+}
+
+/**
+ * 完整 3D slab 射线检测：对 WORLD_COLLIDABLES 中的每个 box 计算精确 t 值，
+ * 返回最小正 t 对应的命中面、表面法线和材质。
+ *
+ * 性能：当前 ~20-40 个 CollisionBox，O(n) 简单比较在 30Hz tick 中完全可忽略。
+ */
+export function rayWallHit(
+  origin: Vec3,
+  direction: Vec3,
+  maxDistance: number,
+): RayHit | null {
+  let nearest: RayHit | null = null;
+  const invDx = Math.abs(direction.x) < 1e-10 ? 1e30 : 1 / direction.x;
+  const invDy = Math.abs(direction.y) < 1e-10 ? 1e30 : 1 / direction.y;
+  const invDz = Math.abs(direction.z) < 1e-10 ? 1e30 : 1 / direction.z;
+
+  for (const box of WORLD_COLLIDABLES) {
+    // 3D slab 法：计算每个轴的 tMin/tMax
+    let tMin = -Infinity;
+    let tMax = Infinity;
+
+    let faceMin: "xmin" | "xmax" | "zmin" | "zmax" | "ymin" | "ymax" | null = null;
+
+    // X 轴 slab
+    let t1 = (box.minX - origin.x) * invDx;
+    let t2 = (box.maxX - origin.x) * invDx;
+    let xmin = Math.min(t1, t2);
+    let xmax = Math.max(t1, t2);
+    if (xmin > tMin) { tMin = xmin; faceMin = t1 < t2 ? "xmin" : "xmax"; }
+    tMax = Math.min(tMax, xmax);
+    if (tMin > tMax) continue;
+
+    // Z 轴 slab
+    t1 = (box.minZ - origin.z) * invDz;
+    t2 = (box.maxZ - origin.z) * invDz;
+    xmin = Math.min(t1, t2);
+    xmax = Math.max(t1, t2);
+    if (xmin > tMin) { tMin = xmin; faceMin = t1 < t2 ? "zmin" : "zmax"; }
+    tMax = Math.min(tMax, xmax);
+    if (tMin > tMax) continue;
+
+    // Y 轴 slab（新增：完整的顶面+底面检测）
+    t1 = (box.bottomY - origin.y) * invDy;
+    t2 = (box.topY - origin.y) * invDy;
+    xmin = Math.min(t1, t2);
+    xmax = Math.max(t1, t2);
+    if (xmin > tMin) { tMin = xmin; faceMin = t1 < t2 ? "ymin" : "ymax"; }
+    tMax = Math.min(tMax, xmax);
+    if (tMin > tMax) continue;
+
+    // 跳过射线起点就在 box 内部的情况（tMin < 0）—— 这种不算"新命中"
+    if (tMin < 0) continue;
+    if (tMin > maxDistance) continue;
+
+    // 判定 face 和 normal
+    let normal: Vec3;
+    let face: RayHit["face"];
+    switch (faceMin) {
+      case "xmin": normal = { x: -1, y: 0, z: 0 }; face = "side"; break;
+      case "xmax": normal = { x: 1, y: 0, z: 0 }; face = "side"; break;
+      case "zmin": normal = { x: 0, y: 0, z: -1 }; face = "side"; break;
+      case "zmax": normal = { x: 0, y: 0, z: 1 }; face = "side"; break;
+      case "ymax": normal = { x: 0, y: 1, z: 0 }; face = "top"; break;
+      case "ymin": normal = { x: 0, y: -1, z: 0 }; face = "bottom"; break;
+      default: normal = { x: 0, y: 1, z: 0 }; face = "top";
+    }
+
+    if (nearest === null || tMin < nearest.distance) {
+      nearest = {
+        distance: tMin,
+        normal,
+        surfaceKind: box.surfaceKind,
+        solidKind: box.solidKind,
+        parentId: box.parentId,
+        point: {
+          x: origin.x + direction.x * tMin,
+          y: origin.y + direction.y * tMin,
+          z: origin.z + direction.z * tMin,
+        },
+        face,
+        box,
+      };
+    }
+  }
+  return nearest;
+}
+
+/**
+ * 旧接口兼容层：返回射线到建筑的最近距离。
+ * 内部调用 rayWallHit，保留给 Boss 喷射、怪物视野遮挡等 2D 场景使用。
+ */
 export function rayWallDistance(
   origin: Vec3,
   direction: Vec3,
   maxDistance: number,
 ): number | null {
-  let nearest: number | null = null;
-  for (const box of SOLID_BOXES) {
-    let tMin = 0;
-    let tMax = maxDistance;
-
-    if (Math.abs(direction.x) < 1e-8) {
-      if (origin.x < box.minX || origin.x > box.maxX) continue;
-    } else {
-      const t1 = (box.minX - origin.x) / direction.x;
-      const t2 = (box.maxX - origin.x) / direction.x;
-      tMin = Math.max(tMin, Math.min(t1, t2));
-      tMax = Math.min(tMax, Math.max(t1, t2));
-      if (tMin > tMax) continue;
-    }
-
-    if (Math.abs(direction.z) < 1e-8) {
-      if (origin.z < box.minZ || origin.z > box.maxZ) continue;
-    } else {
-      const t1 = (box.minZ - origin.z) / direction.z;
-      const t2 = (box.maxZ - origin.z) / direction.z;
-      tMin = Math.max(tMin, Math.min(t1, t2));
-      tMax = Math.min(tMax, Math.max(t1, t2));
-      if (tMin > tMax) continue;
-    }
-
-    if (tMin > tMax) continue;
-    if (origin.y + direction.y * tMin > box.height) continue;
-    if (nearest === null || tMin < nearest) nearest = tMin;
-  }
-  return nearest;
+  const hit = rayWallHit(origin, direction, maxDistance);
+  return hit === null ? null : hit.distance;
 }
 
 function raySphereDistance(
@@ -260,7 +342,7 @@ export class ActorManager {
       pitch: Math.max(-1.4, Math.min(1.4, event.pitch)),
       buttons:
         event.buttons &
-        (INPUT_BUTTON.SPRINT | INPUT_BUTTON.FIRE | INPUT_BUTTON.RELOAD),
+        (INPUT_BUTTON.SPRINT | INPUT_BUTTON.FIRE | INPUT_BUTTON.RELOAD | INPUT_BUTTON.JUMP),
     };
     actor.lastInputAtMs = nowMs;
     return true;
@@ -503,6 +585,9 @@ export class ActorManager {
         burnDps: 0,
         input: null,
         lastInputAtMs: 0,
+        velY: 0,
+        grounded: true,
+        jumpHeld: false,
       };
       this.resetActor(actor, room);
       this.actors.set(player.id, actor);
@@ -555,6 +640,8 @@ export class ActorManager {
 
       if (!actor.input || nowMs - actor.lastInputAtMs > MOVEMENT.INPUT_TIMEOUT_MS) {
         this.stop(actor);
+        // 输入断流时仍要让角色把重力走完，避免悬停在空中。
+        this.stepVertical(actor, dt);
         continue;
       }
 
@@ -577,10 +664,11 @@ export class ActorManager {
         radius,
         TOWN_SQUARE.world.area.depth / 2,
       );
-      const resolvedX = this.isBlocked(nextX, actor.position.z, radius)
+      // 阻挡判定带当前高度：站在屋顶/箱顶上时，不再被脚下的墙体或箱子卡住。
+      const resolvedX = this.isBlocked(nextX, actor.position.z, radius, actor.position.y)
         ? actor.position.x
         : nextX;
-      const resolvedZ = this.isBlocked(resolvedX, nextZ, radius)
+      const resolvedZ = this.isBlocked(resolvedX, nextZ, radius, actor.position.y)
         ? actor.position.z
         : nextZ;
 
@@ -593,6 +681,10 @@ export class ActorManager {
       actor.position.z = resolvedZ;
       actor.yaw = actor.input.yaw;
       actor.pitch = actor.input.pitch;
+
+      // 垂直方向：跳跃边沿 + 重力 + 落地 + 走出边缘坠落（服务端权威）。
+      this.stepVertical(actor, dt);
+      actor.velocity.y = actor.velY;
 
       if (room.phase === ROOM_PHASE.FIGHTING) {
         if ((actor.input.buttons & INPUT_BUTTON.RELOAD) !== 0) {
@@ -753,11 +845,15 @@ export class ActorManager {
       }
     }
 
-    const wallDistance = rayWallDistance(origin, direction, weapon.range);
-    if (wallDistance !== null && wallDistance < distance) {
-      distance = wallDistance;
+    const wallHit = rayWallHit(origin, direction, weapon.range);
+    let hitNormal: Vec3 | undefined;
+    let hitSurface: "concrete" | "wood" | "metal" | "grass" | "fabric" | "plastic" | "stone" | undefined;
+    if (wallHit !== null && wallHit.distance < distance) {
+      distance = wallHit.distance;
       hit = null;
       hitMonster = null;
+      hitNormal = wallHit.normal;
+      hitSurface = wallHit.surfaceKind as typeof hitSurface;
     }
 
     let damage = 0;
@@ -788,6 +884,8 @@ export class ActorManager {
       hitPlayerId: hit?.playerId ?? hitMonster?.id ?? null,
       damage,
       atMs: nowMs,
+      hitNormal,
+      hitSurface,
     });
   }
 
@@ -1156,10 +1254,10 @@ export class ActorManager {
       radius,
       TOWN_SQUARE.world.area.depth / 2,
     );
-    const resolvedX = this.isBlocked(nextX, monster.position.z, radius)
+    const resolvedX = this.isBlocked(nextX, monster.position.z, radius, monster.position.y)
       ? monster.position.x
       : nextX;
-    const resolvedZ = this.isBlocked(resolvedX, nextZ, radius)
+    const resolvedZ = this.isBlocked(resolvedX, nextZ, radius, monster.position.y)
       ? monster.position.z
       : nextZ;
     monster.velocity = {
@@ -1230,6 +1328,9 @@ export class ActorManager {
     actor.bossPhase = 1;
     actor.burnUntilMs = 0;
     actor.burnDps = 0;
+    actor.velY = 0;
+    actor.grounded = true;
+    actor.jumpHeld = false;
     this.stop(actor);
   }
 
@@ -1256,7 +1357,67 @@ export class ActorManager {
     return Math.max(-halfSize + radius, Math.min(halfSize - radius, value));
   }
 
-  private isBlocked(x: number, z: number, radius: number): boolean {
+  /**
+   * 垂直运动：跳跃边沿、重力、落地与边缘坠落。
+   * 站立检测复用 world 包的 findStandableTopY，与客户端预测同源。
+   */
+  private stepVertical(actor: ActorState, dt: number): void {
+    const jumpPressed =
+      actor.input !== null && (actor.input.buttons & INPUT_BUTTON.JUMP) !== 0;
+    if (jumpPressed && !actor.jumpHeld && actor.grounded && actor.hp > 0) {
+      actor.velY = MOVEMENT.JUMP_SPEED_MPS;
+      actor.grounded = false;
+    }
+    actor.jumpHeld = jumpPressed;
+
+    if (actor.grounded) {
+      const supported =
+        actor.position.y <= 1e-4 ||
+        findStandableTopY(
+          actor.position.x,
+          actor.position.z,
+          actor.position.y - MOVEMENT.STAND_TOLERANCE_M,
+          actor.position.y + MOVEMENT.STAND_TOLERANCE_M,
+        ) !== null;
+      if (supported) return;
+      // 脚下已经没有可站立面：走出屋顶/箱顶边缘，开始下落。
+      actor.grounded = false;
+      actor.velY = 0;
+    }
+
+    const prevY = actor.position.y;
+    actor.velY -= MOVEMENT.GRAVITY_MPS2 * dt;
+    const nextY = prevY + actor.velY * dt;
+    if (actor.velY > 0) {
+      actor.position.y = nextY;
+      return;
+    }
+
+    // 下落：检测本 tick 是否穿过某块可站立顶面（带宽防穿透）
+    const landedTop = findStandableTopY(
+      actor.position.x,
+      actor.position.z,
+      nextY - 0.05,
+      prevY + 0.05,
+    );
+    if (nextY <= 0) {
+      actor.position.y = 0;
+      actor.velY = 0;
+      actor.grounded = true;
+    } else if (landedTop !== null && nextY <= landedTop) {
+      actor.position.y = landedTop;
+      actor.velY = 0;
+      actor.grounded = true;
+    } else {
+      actor.position.y = nextY;
+    }
+  }
+
+  /**
+   * 平面阻挡判定。带 baseY：只有比当前高度更高的障碍才阻挡，
+   * 因此站在屋顶/箱顶上时不会被脚下的墙体或箱子卡住。
+   */
+  private isBlocked(x: number, z: number, radius: number, baseY = 0): boolean {
     const halfWidth = TOWN_SQUARE.world.area.width / 2;
     const halfDepth = TOWN_SQUARE.world.area.depth / 2;
     if (
@@ -1269,6 +1430,7 @@ export class ActorManager {
     }
     return SOLID_BOXES.some(
       (box) =>
+        box.height > baseY + MOVEMENT.STAND_TOLERANCE_M &&
         x + radius > box.minX &&
         x - radius < box.maxX &&
         z + radius > box.minZ &&

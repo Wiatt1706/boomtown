@@ -322,7 +322,7 @@ M0 期间我方可继续输出：**M0 周计划任务卡、协议事件表草案
 | W7 编辑器与场景热更新 | §11、§12 | [`packages/world/src/index.ts`](../packages/world/src/index.ts) | **骨架，排序后置**：基础保存校验存在，但卡墙、连通性、落点、版本队列、间隙切换和回滚未完成；先完成可玩闭环，再开发编辑器，不创建占位面板。 |
 | W8 卡通渲染与资产管线 | §5、§6 | [`apps/web/src/app/game-scene.tsx`](../apps/web/src/app/game-scene.tsx)、[`packages/world/src/index.ts`](../packages/world/src/index.ts) | **最小场景骨架**：R3F 已渲染小镇、建筑、守卫/Boss 和本地选中环，并对权威位置做插值；Toon 材质、描边、HDRI、统一资产接口、资产元数据和真实第三方资产验证未实现，不预设 Polyfork 能力已经可用。 |
 | W9 HUD、反馈与新手引导 | §13 | [`apps/web/src/app/page.tsx`](../apps/web/src/app/page.tsx)、[`apps/web/src/app/globals.css`](../apps/web/src/app/globals.css)、[`apps/web/src/app/audio.ts`](../apps/web/src/app/audio.ts) | **战斗 HUD 与回合结算已验收**：连接/重连、六态、在线人数、角色、坐标、Boss 血条与阶段、本地血量、武器/弹药、换弹、复活倒计时、践踏/喷射双技能冷却、灼烧状态、命中准星反馈、结算面板与间隙倒计时已实现。本轮新增地面喷射预警/光束、Boss 阶段配色、WebAudio 合成音效（射击/命中/践踏/喷射/阶段/倒下/结算）。综合积分权重、下一任 Boss 候选展示、击倒动画和完整新手引导未实现。 |
-| W10 测试与真实可玩验收 | §15～§17 | [`apps/game-server/src/balance.test.ts`](../apps/game-server/src/balance.test.ts)、[`apps/game-server/src/server.test.ts`](../apps/game-server/src/server.test.ts)、[`tools/acceptance`](../tools/acceptance) | **移动、战斗、M2 初步成型与平衡回归均已验收**：51 个领域/协议/Actor/网络/平衡测试通过；真实双客户端覆盖移动互见、刷新重连、射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活；真实三客户端覆盖 1 Boss + 2 守卫、二阶段切换、喷射命中与灼烧；多客户端脚本 [`load-multi-client.mjs`](../tools/acceptance/load-multi-client.mjs) 已验证 10 标签同局（10 Actor、0 控制台错误）与守卫对齐后造成权威伤害。60FPS、100～200ms 延迟与丢包、真实多设备仍未验收。 |
+| W10 测试与真实可玩验收 | §15～§17 | [`apps/game-server/src/balance.test.ts`](../apps/game-server/src/balance.test.ts)、[`apps/game-server/src/server.test.ts`](../apps/game-server/src/server.test.ts)、[`tools/acceptance`](../tools/acceptance) | **移动、战斗、M2 初步成型与平衡回归均已验收**：51 个领域/协议/Actor/网络/平衡测试通过；真实双客户端覆盖移动互见、刷新重连、射击扣血、Boss 击破结算、Boss 轮换、践踏击倒与自动复活；真实三客户端覆盖 1 Boss + 2 守卫、二阶段切换、喷射命中与灼烧；多客户端脚本 [`load-multi-client.mjs`](../tools/acceptance/load-multi-client.mjs) 已验证 10 标签同局（10 Actor、0 控制台错误）与守卫对齐后造成权威伤害。弱网：`?net=` 注入 + `window.__boomtownNet` 遥测 + [`weak-network.mjs`](../tools/acceptance/weak-network.mjs) 已实现，150ms/5% 七项检查通过（宿主 CPU 91%，服务端 tick 降到 7.9Hz，15Hz 节奏与 200ms 数据点待空闲机器补测）；真实多设备仍未验收。 |
 
 ### 11.2 模块到阶段的反向索引
 
@@ -400,4 +400,25 @@ M0 期间我方可继续输出：**M0 周计划任务卡、协议事件表草案
 | W11-03 HUD 与菜单视觉 | **部分实现**：准心/ADS 已落地 | [`page.tsx`](../apps/web/src/app/page.tsx)、[`globals.css`](../apps/web/src/app/globals.css) | 准心四臂 + 中心点 + 外环，ADS 变橙/收紧，命中扩散；弹道从枪口出发；红点镜细化。罗盘刻度、分段血条、伤害弧、字幕与菜单视觉仍未做。 |
 | W11-04 程序化材质与道具批处理 | **部分实现**：道具细节 + 碰撞 | [`procedural.ts`](../apps/web/src/app/procedural.ts)、`game-scene.tsx`、[`packages/world/src/index.ts`](../packages/world/src/index.ts) | 建筑基座/门框/雨棚/招牌/屋顶细节，喷泉/长椅/木箱/路灯/树/花箱细化；`WORLD_SOLIDS` 统一服务端与客户端道具碰撞（AABB，含弹药箱/武器架）。未做 8～12 种新材质、图集与 InstancedMesh 批处理。 |
 | W11-05 守卫手感、Boss 第三人称、音频与 bench | 未开始（已登记） | `game-scene.tsx`、[`weapons.ts`](../apps/web/src/app/weapons.ts)、[`audio.ts`](../apps/web/src/app/audio.ts) | Boss 恢复 V3.0 §7.2 肩后第三人称；不引入新依赖。 |
+
+### 11.9 W10-01 弱网注入与遥测（2026-12-02）
+
+- **为什么在客户端注入**：geckos.io 走 WebRTC DataChannel（UDP），CDP 的 `Network.emulateNetworkConditions` 只影响 HTTP/WebSocket，无法给实时通道加延迟/丢包；OS 级整形在 Windows 上又需要第三方工具。客户端注入对「用户视角的到达时间」与「服务端视角的上行到达」是等价的。
+- **参数**：`?net=150`（单程 150ms）、`?net=150,5`（单程 150ms + 5% 丢包）、`?net=latency:200,loss:5,jitter:20`。单程延迟，RTT ≈ 2×；`?net=` 缺省时只统计不注入。
+- **作用范围**：下行除 `welcome`/`error` 外的服务端事件统一延迟交付，其中 `snapshot` 再按概率丢弃；上行 `input`、`ping` 延迟/丢弃；`join`、射击、切枪、技能、交互等 reliable 事件不参与丢包，避免把「弱网」变成「功能被丢弃」。
+- **遥测**（`window.__boomtownNet.stats()`）：上行 input 发送速率/丢包数、服务端应用速率（读自己 Actor 的 `sequence`）、下行原始到达与交付速率/间隔分位、乱序丢弃、tick 间隔、注入实际滞后、ping/pong RTT。
+- **验收脚本**：[`weak-network.mjs`](../tools/acceptance/weak-network.mjs)（两个独立浏览器进程 + `?render=0` → 进战斗 → 按住 W 采样 → 断言 30Hz 吞吐、交付链路、注入准时、RTT、位移）。
+- **结果（150ms/5%）**：输入 26.7~30.3 次/秒、发送端丢包 3.6%、服务端应用 30.6 次/秒、注入滞后 p95 50.5ms、RTT p50 486ms、交付/原始 7.4/7.9 且乱序 0、12s 位移 13.4m、0 控制台错误，七项检查全过。15Hz 节奏因宿主 CPU 饱和（服务端 tick 降到 7.9Hz）未判定，200ms 数据点未取得。见 [`docs/acceptance/2026-12-02-weak-network.md`](../docs/acceptance/2026-12-02-weak-network.md)。
+- **边界**：应用层模拟，不是内核整形；`?render=0` 跳过 WebGL，所以本记录不含帧率（帧率见 W11-01）；两个浏览器进程仍在同一台机器，不是两台设备；局域网真实链路仍需真人验证。
+
+### 11.10 W12 真实模型资产管线（2026-12-02）
+
+> 原则：先把手感与碰撞做成「数据驱动」，再换皮。资产只替换**渲染**，碰撞与命中仍由 `packages/world` + 服务端权威决定，避免「看起来有模型、打上去是空气」。
+
+| 子项 | 状态 | 代码锚点 | 边界 / 下一缺口 |
+|---|---|---|---|
+| W12-01 场景道具 GLB 管线 | **已实现；真实客户端联调通过（零真实素材）** | [`public/models/manifest.json`](../apps/web/public/models/manifest.json)、[`assets.ts`](../apps/web/src/app/assets.ts)、`game-scene.tsx` `PropMesh`/`ProceduralProp`、[`packages/world/src/index.ts`](../packages/world/src/index.ts) | 清单 `kind → { file, scale, yawDeg, yOffset, shadows }` 运行时拉取；`three` 自带 `GLTFLoader`（不新增依赖）+ 同文件缓存 + 克隆实例化 + 失败静默回退；未登记/加载失败一律走原程序化几何，零资产时画面等价。开发期用新导出的 `PROP_SOLIDS` 比对模型包围盒与碰撞盒并告警，不改碰撞数据。测试用临时 GLB 验证全链路后已删除。未接真实授权素材；未做 Draco/meshopt；未在 `next start` 生产构建下验过资产路径。见 [`acceptance/2026-12-02-model-asset-pipeline.md`](./acceptance/2026-12-02-model-asset-pipeline.md)。 |
+| W12-02 角色/武器模型与动画 | 未开始（已登记） | `game-scene.tsx` `ActorSlot`/`MonsterSlot`/`WeaponModel`、`assets.ts` | 需要 `AnimationMixer` + `idle/walk/run/attack` 动作名映射；第一人称 viewmodel 与第三人称共用同一 GLB，靠骨骼挂点而非重新建模。素材来源与授权待确认。 |
+| W12-03 建筑套件与可进入室内 | 未开始（已登记） | [`packages/world/src/town-square.json`](../packages/world/src/town-square.json)、`game-scene.tsx` `Building`、`WORLD_COLLIDABLES` | 现有建筑是实心 AABB（屋顶 6.9m、ledge 2.8m，1m 跳跃不可达）。要进房屋/上屋顶必须先把墙拆成带门窗洞口的盒，并同步服务端射线与站立数据；外挂梯/攀爬锚点走 `climbPoints`。 |
+
 

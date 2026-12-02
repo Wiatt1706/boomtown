@@ -1,10 +1,10 @@
 # 当前状态
 
 ```yaml
-updated: 2026-12-01
-phase: W10 AI 小怪（服务端权威）已实现并验收
-next_id: W10-01
-gate: test 54/54 · typecheck ok · build ok · 小怪双客户端验收 ok（56.4/57.4 FPS）
+updated: 2026-12-02
+phase: W12-01 场景道具 GLB 资产管线已实现并在真实客户端联调通过（未接真实素材）
+next_id: W12-02
+gate: test 55/55 · typecheck ok · 模型管线客户端联调通过 · 弱网 150ms/5% 已过（200ms 与 15Hz 节奏补测待空闲机器）
 blocked: none
 ```
 
@@ -40,18 +40,34 @@ blocked: none
 
 - **W11-03/04 弹道起点、准心与道具碰撞（2026-12-02）**：本地弹道改为从枪口世界坐标出发（`ShotTracerState.local` + 相机局部枪口偏移），不再从屏幕中心/脸部射出；准心重做为四臂 + 中心点 + 外环，ADS 时变橙、间隙 4→2px、外环 26→22px，修复 `--signal-hot` 未定义导致 ADS 四臂透明；红点镜增加镜筒/镜片/红点/护翼。`packages/world` 新增 `WORLD_SOLIDS`（建筑 + 喷泉/长椅/木箱/路灯/树/花箱/弹药箱/武器架 AABB），服务端移动与射线、客户端预测共用同一份数据；新增「中央喷泉不可穿过」测试。场景加建筑基座/门框/雨棚/招牌/屋顶女儿墙、喷泉池沿/水柱、长椅板条、木箱边框、多层树冠、花箱土壤与多色花。`pnpm verify` 55/55，浏览器 errors 0。边界：未做真人完整对局与客户端/服务端逐帧碰撞对比；曳光线完整帧未截图；喷泉只挡移动、不挡 1.55m 子弹；道具 AABB 四角有轻微空气墙。见 [`docs/acceptance/2026-12-02-combat-visual-collision.md`](./acceptance/2026-12-02-combat-visual-collision.md)。
 
+- **W10-01 弱网注入与网络遥测（2026-12-02）**：WebRTC DataChannel 走 UDP，CDP 的 `Network.emulateNetworkConditions` 只作用于 HTTP/WebSocket，因此改为客户端等价注入——新增 [`net-sim.ts`](../apps/web/src/app/net-sim.ts)：`?net=150,5`（单程 150ms + 5% 丢包，`?net=latency:200,loss:5,jitter:20` 亦可）让下行服务端事件统一延迟交付、其中快照再按概率丢弃，上行 input 与 ping 延迟发出/按概率丢弃（reliable 的射击/切枪/技能/交互不参与丢包）。遥测经 `window.__boomtownNet.stats()` 暴露：上行发送速率/丢包、服务端应用速率（读自己 Actor 的 `sequence`）、下行原始到达与交付速率、间隔分位、tick 间隔、乱序丢弃、注入滞后、ping/pong RTT。新增 [`tools/acceptance/weak-network.mjs`](../tools/acceptance/weak-network.mjs)（两个独立浏览器进程 + `?render=0` 去掉软件渲染干扰）。**150ms/5% 七项检查全部通过**：输入 26.7~30.3 次/秒、发送端丢包 3.6%、服务端应用 30.6 次/秒、注入滞后 p95 50.5ms、RTT p50 486ms（≈2×150 + 宿主开销）、交付/原始快照比 7.4/7.9 且乱序 0、12s 位移 13.4m、0 控制台错误。**未判定**：服务端 15Hz 快照节奏——测量期间整机 CPU ≈91%，服务端 tick 实测降到 7.9Hz；**未取得**：200ms/5% 数据点（该次浏览器被 CPU 饿死，数据无效）。见 [`docs/acceptance/2026-12-02-weak-network.md`](./acceptance/2026-12-02-weak-network.md)。
+
+- **W12-01 场景道具模型资产管线（2026-12-02）**：新增 [`apps/web/public/models/manifest.json`](../apps/web/public/models/manifest.json)（`kind → { file, scale, yawDeg, yOffset, shadows }`）与 [`apps/web/src/app/assets.ts`](../apps/web/src/app/assets.ts)：清单运行时拉取、`three` 自带 `GLTFLoader` 加载（不新增依赖）、同文件共享缓存、克隆实例化（缩放/朝向/阴影）、失败静默回退；`PropMesh` 命中清单渲染 GLB，否则走原 `ProceduralProp`，零资产时画面与接入前等价。开发期用 `PROP_SOLIDS`（`packages/world` 新导出）比对模型包围盒与碰撞盒并告警，碰撞数据仍由服务端权威。已用临时测试 GLB 在真实客户端跑通全链路（控制台打出 `fountain 模型 0.84×0.95×0.84m / 碰撞 4.60×1.20×4.60m`），测试资产已删、`props` 保持为空。见 [`docs/acceptance/2026-12-02-model-asset-pipeline.md`](./acceptance/2026-12-02-model-asset-pipeline.md)。
+
 ## 正在做
 
-无。AI 小怪已上线（服务端权威），等待真人试玩反馈（小怪压力、TTK、外观）。
+`W12-02`：把资产管线接到**角色/建筑/武器**——角色需要骨骼动画（`AnimationMixer` + idle/walk/run/attack 动作名映射），建筑需要可开洞的门窗套件并同步 `WORLD_COLLIDABLES`。素材来源与授权待用户确认（Polyfork / Poly Haven / 自制）。
 
 ## 下一步
 
-`W10-01` 弱网与性能验收：注入 100～200ms 延迟与 5% 丢包，测 30Hz 输入吞吐、快照连续性，并用真实 GPU（非 swiftshader）测 60FPS。备选并行项：真人 3～4 人试玩（验证小怪压力、喷射/灼烧/阶段手感）、`W6-01` 可进入建筑与屋顶路线。
+1. 选素材来源与首批范围（建议先做喷泉、路灯、木箱、长椅四类静态道具，改清单即可换模型）。
+2. `W12-02` 角色 GLB + 动画状态机（第三人称远端与第一人称 viewmodel 共用）。
+3. `W6-01` 可进入建筑与屋顶路线（当前屋顶 6.9m / ledge 2.8m，1m 跳跃不可达，需外挂梯与攀爬锚点）。
+4. `W10-01` 补测：整机 CPU < 40% 时重跑 `node tools/acceptance/weak-network.mjs`，补 200ms 数据点与 15Hz 快照节奏。
+5. 真人 3～4 人试玩（验证小怪压力、喷射/灼烧/阶段手感）。
 
 第一条命令：
 
 ```bash
 git pull --ff-only; pnpm install --frozen-lockfile; pnpm verify
+```
+
+弱网补测（先重启实时服务拿干净房间，再启动 Web 生产构建）：
+
+```bash
+node tools/acceptance/weak-network.mjs
+$env:ACCEPTANCE_NET="200,5"; node tools/acceptance/weak-network.mjs
+$env:ACCEPTANCE_NET="0"; node tools/acceptance/weak-network.mjs
 ```
 
 平衡数值复核（改武器/技能后必跑）：
@@ -70,11 +86,11 @@ $env:PORT=3001; pnpm --filter @boomtown/web start
 
 ## 明确不做 / 未验收
 
-- 未验收：9 守卫**同时**开火（浏览器同一时刻只允许一个标签持有指针锁）、60FPS、100～200ms 延迟与 5% 丢包、30Hz 持续输入吞吐、两台真实设备、真人 3～4 人试玩、**AI 小怪的视觉外观（本机无交互桌面会话，截图抓不到 WebGL 层）**。
+- 未验收：9 守卫**同时**开火（浏览器同一时刻只允许一个标签持有指针锁）、60FPS、服务端 15Hz 快照节奏与 200ms 延迟数据点（150ms/5% 已过；宿主 CPU 饱和导致 tick 降频，补测待空闲机器）、两台真实设备、真人 3～4 人试玩、**AI 小怪的视觉外观（本机无交互桌面会话，截图抓不到 WebGL 层）**。
 - 未实现：追踪导弹、Boss 召唤小怪、防拖沓、攀爬与室内、编辑器与场景热更新。
 - 小怪限制：不阻挡玩家、不互相阻挡、无寻路（贴墙按 X/Z 分轴滑行）；Boss 技能不对小怪结算；小怪不攻击 Boss。
 - 已知约束：客户端预测的碰撞判定 `isBlockedAt`（`game-scene.tsx`）必须与服务端 `actor-manager.isBlocked` 保持逐字一致；改动任一侧都要同步另一侧，否则会出现贴墙回弹。
-- 明确不做（本阶段）：Socket.IO 替换、AI Boss、占位式编辑器面板、大规模资产管线。
+- 明确不做（本阶段）：Socket.IO 替换、AI Boss、占位式编辑器面板；资产管线只覆盖场景道具，角色/建筑/武器接线与美术素材采购另立项，不做 Draco/meshopt 压缩解码。
 - 验收环境限制：同一 Edge 进程多标签；headless + swiftshader 的 rAF 帧率（前台 6～7 FPS）不代表真实 GPU。
 - 数值状态：`baseHp` 已按机械上界校准到 3～6 分钟区间下沿；喷射/灼烧与阶段倍率仍为初版，需真人试玩后再调。
 - 待确认：设计文档 §2.7 写的是 2 人 65% / 4 人 80% / 6 人 90% 的曲线，当前实现是 1/9 线性缩放（保证任意人数 TTK 一致）。两者不一致，需产品确认后再改。
