@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
-import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
+import type { ActorSnapshot, MissileSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
 import { TOWN_SQUARE } from "@boomtown/world";
 import { GameNetwork, findInteractable } from "./game-network";
 import type {
@@ -10,6 +10,8 @@ import type {
   InteractResolvedEvent,
   LookState,
   MonsterAttackEvent,
+  MissileDetonatedEvent,
+  BossStunnedEvent,
   RoundEndedEvent,
   GuardDownEvent,
   PlayerRespawnedEvent,
@@ -17,6 +19,7 @@ import type {
   PhaseChangedEvent,
 } from "./game-network";
 import { GameScene } from "./game-scene";
+import { TestRoleSwitch } from "./TestRoleSwitch";
 import type {
   BreathWarningState,
   HitSparkState,
@@ -80,6 +83,10 @@ interface SceneSnapshotRef {
   stomp: StompWarningState | null;
   breath: BreathWarningState | null;
   hits: HitSparkState[];
+  /** 飞行中的 Boss 导弹（服务端快照） */
+  missiles: MissileSnapshot[];
+  /** 已爆炸的导弹，给渲染层做一次性冲击波 */
+  blasts: MissileBlast[];
   serverNow: number;
   localPlayerId: string;
   lastShotsCullAt: number;
@@ -92,6 +99,13 @@ interface SceneSnapshotRef {
   reloadAt: number;
   /** 本次换弹总时长（ms） */
   localReloadDurationMs: number;
+}
+
+interface MissileBlast {
+  id: number;
+  position: Vec3;
+  receivedAt: number;
+  intercepted: boolean;
 }
 
 interface KillFeedItem {
@@ -126,7 +140,7 @@ const LOADING_TIPS = [
   "左键射击 · 右键瞄准 · R 换弹",
   "E 拾取武器 / 补充弹药",
   "1 / 2 / 3 切换手枪、冲锋枪、步枪",
-  "Boss 按 Q 践踏、F 喷射",
+  "Boss 按 Q 践踏 · F 喷射 · R 导弹",
   "支持手柄与触屏：设置里可调灵敏度",
 ];
 
@@ -151,6 +165,7 @@ export default function Home() {
   const shotId = useRef(0);
   const stompId = useRef(0);
   const breathId = useRef(0);
+  const blastId = useRef(0);
   const previousHp = useRef(0);
   const playerIdRef = useRef("");
   /** 上次刷新 HUD 的时间，用于把 setState 节流到 ~10Hz */
@@ -178,6 +193,8 @@ export default function Home() {
     stomp: null,
     breath: null,
     hits: [],
+    missiles: [],
+    blasts: [],
     serverNow: 0,
     localPlayerId: "",
     lastShotsCullAt: 0,
@@ -213,6 +230,8 @@ export default function Home() {
   const snapshotReadyRef = useRef(false);
   const [loadingDone, setLoadingDone] = useState(false);
   const [loadingHidden, setLoadingHidden] = useState(false);
+  /** 触屏控件依赖 localStorage 设置，挂载后再渲染，避免 SSR/CSR 水合不一致 */
+  const [touchReady, setTouchReady] = useState(false);
   const [tipIndex, setTipIndex] = useState(0);
   const [envInfo, setEnvInfo] = useState("");
   const handleSceneReady = useCallback(() => setSceneReady(true), []);
@@ -242,8 +261,11 @@ export default function Home() {
 
   /** R 键 / 触屏换弹：立刻给本地表现反馈，服务端另行权威处理 */
   const triggerReload = () => {
-    const local = sceneStateRef.current.actors.find(
-      (actor) => actor.playerId === sceneStateRef.current.localPlayerId,
+    const sid = sceneStateRef.current;
+    // Boss 的 R 是导弹技能，不触发换弹动画/音效
+    if (sid.room?.bossId === sid.localPlayerId) return;
+    const local = sid.actors.find(
+      (actor) => actor.playerId === sid.localPlayerId,
     );
     const cfg = weaponVisual(local?.weapon);
     sceneStateRef.current.reloadAt = performance.now();
@@ -255,7 +277,6 @@ export default function Home() {
 
   const triggerJump = () => {
     network.current?.requestJump();
-    gameAudio.jump();
   };
 
   useEffect(() => {
@@ -286,7 +307,13 @@ export default function Home() {
           // Canvas ref：每帧 useFrame 直接读，不参与 React 渲染
           sceneStateRef.current.actors = event.actors;
           sceneStateRef.current.room = event.room;
+          sceneStateRef.current.missiles = event.missiles;
           sceneStateRef.current.serverNow = event.serverTimeMs;
+          if (sceneStateRef.current.blasts.length > 0) {
+            sceneStateRef.current.blasts = sceneStateRef.current.blasts.filter(
+              (blast) => nowMs - blast.receivedAt <= 500,
+            );
+          }
           // 过期清理：用时间间隔阈值，避免每帧都过滤
           if (nowMs - sceneStateRef.current.lastShotsCullAt > 50) {
             sceneStateRef.current.shots = sceneStateRef.current.shots.filter(
@@ -446,7 +473,7 @@ export default function Home() {
           if (event.hitPlayerId) {
             sceneStateRef.current.hits = [
               ...sceneStateRef.current.hits,
-              { id: ++shotId.current, position: event.to, receivedAt },
+              { id: ++shotId.current, position: event.to, receivedAt, local: isLocalShooter },
             ];
           }
           // setState 留给 HUD
@@ -466,42 +493,83 @@ export default function Home() {
           ]);
 
           // 枪声：本地满音量，远端按距离衰减
+          const local = localPosition.current;
+          const distance = local
+            ? Math.hypot(
+                event.from.x - local.x,
+                event.from.y - local.y,
+                event.from.z - local.z,
+              )
+            : 20;
           if (isLocalShooter) {
             sceneStateRef.current.localShotAt = receivedAt;
             sceneStateRef.current.localShotWeapon = event.weapon;
             gameAudio.shot(weaponVisual(event.weapon).sound, { local: true });
           } else {
-            const local = localPosition.current;
-            const distance = local
-              ? Math.hypot(
-                  event.from.x - local.x,
-                  event.from.y - local.y,
-                  event.from.z - local.z,
-                )
-              : 20;
             gameAudio.shot(weaponVisual(event.weapon).sound, {
               local: false,
               distance,
             });
           }
 
+          // 命中场景（墙/地面/道具）：按材质给出冲击声；远端按距离衰减
+          if (!event.hitPlayerId && event.hitSurface) {
+            const strength = isLocalShooter
+              ? 1
+              : Math.max(0, 0.55 * (1 - distance / 40));
+            gameAudio.impact(event.hitSurface, strength);
+          }
+
+          if (event.hitZone === "missile" && isLocalShooter) {
+            // 打爆导弹：轻量命中提示，爆炸表现由 missile_detonated 驱动
+            setHitKind("hit");
+            setHitMarkerAt(receivedAt);
+            gameAudio.hit(false);
+          }
           if (event.hitPlayerId) {
             setHits((previous) => [
               ...previous,
-              { id: ++shotId.current, position: event.to, receivedAt },
+              { id: ++shotId.current, position: event.to, receivedAt, local: isLocalShooter },
             ]);
             if (event.hitPlayerId === playerIdRef.current) {
               // 自己被打中：伤害方向弧 + 受击音
               pushDamageMark(event.from);
               gameAudio.hurt();
             } else if (isLocalShooter) {
-              // 自己打中别人：命中标记（高伤害用更重的暴击样式）
-              const critical = event.damage >= 80;
+              // 自己打中别人：弱点/核心与高伤害用更重的暴击样式
+              const critical =
+                event.damage >= 80 ||
+                event.hitZone === "head" ||
+                event.hitZone === "core";
               setHitKind(critical ? "crit" : "hit");
               setHitMarkerAt(receivedAt);
               gameAudio.hit(critical);
             }
           }
+        },
+        onMissileDetonated: (event: MissileDetonatedEvent) => {
+          sceneStateRef.current.blasts.push({
+            id: ++blastId.current,
+            position: event.position,
+            receivedAt: performance.now(),
+            intercepted: event.intercepted,
+          });
+          const local = localPosition.current;
+          const distance = local
+            ? Math.hypot(
+                event.position.x - local.x,
+                event.position.y - local.y,
+                event.position.z - local.z,
+              )
+            : 30;
+          gameAudio.impact("metal", Math.max(0, 0.9 * (1 - distance / 45)));
+        },
+        onBossStunned: (event: BossStunnedEvent) => {
+          setNotice({
+            text: `核心过载！Boss 硬直 ${Math.round((event.untilMs - event.atMs) / 1000)}s`,
+            receivedAt: performance.now(),
+          });
+          gameAudio.phase();
         },
         onSkillStarted: (event) => {
           setSkillCooldowns((previous) => ({
@@ -531,6 +599,8 @@ export default function Home() {
             sceneStateRef.current.breath = b;
             setBreath(b);
             gameAudio.breath();
+          } else if (event.skill === "missiles") {
+            setNotice({ text: "追踪导弹已发射", receivedAt: performance.now() });
           }
         },
         onBossPhaseChanged: (event) => {
@@ -598,7 +668,6 @@ export default function Home() {
     const onReloadKey = (event: KeyboardEvent) => {
       if (event.repeat) return;
       if (event.code === "KeyR") triggerReload();
-      if (event.code === "Space") gameAudio.jump();
     };
     window.addEventListener("keydown", onReloadKey);
     return () => {
@@ -647,6 +716,14 @@ export default function Home() {
     0,
     Math.ceil(((skillCooldowns.breath ?? 0) - serverNow) / 1000),
   );
+  const missileRemaining = Math.max(
+    0,
+    Math.ceil(((skillCooldowns.missiles ?? 0) - serverNow) / 1000),
+  );
+  const bossStunnedSeconds =
+    bossActor && bossActor.stunnedUntilMs > serverNow
+      ? Math.ceil((bossActor.stunnedUntilMs - serverNow) / 1000)
+      : 0;
   const bossPhase = bossActor?.bossPhase ?? 1;
   const burningSeconds =
     localActor && localActor.burnUntilMs > serverNow
@@ -747,6 +824,10 @@ export default function Home() {
   }, []);
 
   useEffect(() => {
+    setTouchReady(true);
+  }, []);
+
+  useEffect(() => {
     if (loadingHidden) return;
     const timer = window.setInterval(
       () => setTipIndex((index) => (index + 1) % LOADING_TIPS.length),
@@ -769,6 +850,11 @@ export default function Home() {
       )}
 
       <Compass sceneStateRef={sceneStateRef} look={look} />
+      <TestRoleSwitch
+        network={network}
+        isBoss={isBoss}
+        canSwitch={room?.phase === "FIGHTING"}
+      />
 
       {/* BOSS 也有准心（不同样式），避免出现「随机没有准星」的困惑 */}
       <div
@@ -885,6 +971,11 @@ export default function Home() {
               <em data-testid="boss-phase" data-phase={bossPhase}>
                 第 {bossPhase} 阶段
               </em>
+              {bossActor.stunnedUntilMs > serverNow && (
+                <em className="hud-tag alarm" data-testid="boss-stunned">
+                  硬直 {Math.ceil((bossActor.stunnedUntilMs - serverNow) / 1000)}s
+                </em>
+              )}
             </span>
             <span className="hud-boss-value" data-testid="boss-hp" data-hp={bossActor.hp}>
               {bossPercent.toFixed(0)}%
@@ -989,21 +1080,43 @@ export default function Home() {
       </section>
 
       {isBoss ? (
-        <section className="hud-weapon hud-skills" data-testid="skill-status">
-          <div className="hud-skill">
-            <kbd>Q</kbd>
-            <span>践踏</span>
-            <b>{stompRemaining > 0 ? `${stompRemaining}s` : "就绪"}</b>
+        <section
+          className="hud-boss-panel"
+          data-testid="skill-status"
+          data-boss-panel="1"
+        >
+          <header>
+            <strong>巨兽作战面板</strong>
+            <span>第 {bossPhase} 阶段</span>
+          </header>
+          <div className="hud-boss-skill-grid">
+            <div className="hud-skill" data-ready={stompRemaining <= 0}>
+              <kbd>Q</kbd>
+              <span>践踏 · 8m</span>
+              <b>{stompRemaining > 0 ? `${stompRemaining}s` : "就绪"}</b>
+            </div>
+            <div className="hud-skill" data-ready={breathRemaining <= 0}>
+              <kbd>F</kbd>
+              <span>喷射 · 45m</span>
+              <b>{breathRemaining > 0 ? `${breathRemaining}s` : "就绪"}</b>
+            </div>
+            <div className="hud-skill" data-ready={missileRemaining <= 0}>
+              <kbd>R</kbd>
+              <span>导弹 · 4 枚</span>
+              <b>{missileRemaining > 0 ? `${missileRemaining}s` : "就绪"}</b>
+            </div>
           </div>
-          <div className="hud-skill">
-            <kbd>F</kbd>
-            <span>喷射</span>
-            <b>{breathRemaining > 0 ? `${breathRemaining}s` : "就绪"}</b>
-          </div>
+          <footer>
+            {bossStunnedSeconds > 0
+              ? `核心过载 · 硬直 ${bossStunnedSeconds}s`
+              : "Q 践踏 · F 喷射 · R 导弹｜绕后核心是唯一威胁"}
+          </footer>
         </section>
       ) : (
         <section className="hud-weapon">
-          <span className="hud-weapon-name">{localActor?.weaponName ?? "武器同步中"}</span>
+          <span className="hud-weapon-name">
+            {localActor ? weaponVisual(localActor.weapon).label : "武器同步中"}
+          </span>
           <div className="hud-ammo-line">
             <strong data-testid="local-ammo" data-magazine={localActor?.magazine ?? ""}>
               {localActor ? localActor.magazine : "--"}
@@ -1051,11 +1164,13 @@ export default function Home() {
         />
       </div>
 
-      <TouchControls
-        network={network}
-        onReload={triggerReload}
-        onJump={triggerJump}
-      />
+      {touchReady && (
+        <TouchControls
+          network={network}
+          onReload={triggerReload}
+          onJump={triggerJump}
+        />
+      )}
 
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}
 

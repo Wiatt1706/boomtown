@@ -7,6 +7,9 @@ import {
   PROTOCOL,
   ROLE,
   ROOM_PHASE,
+  accelerateHorizontal,
+  depenetrateCircle,
+  resolvePlanarMove,
 } from "@boomtown/shared";
 import type {
   ActorSnapshot,
@@ -16,7 +19,7 @@ import type {
   Vec3,
   WeaponId,
 } from "@boomtown/shared";
-import { TOWN_SQUARE, WORLD_COLLIDABLES, WORLD_SOLIDS, findStandableTopY, type CollisionBox, type SurfaceKind } from "@boomtown/world";
+import { TOWN_SQUARE, WORLD_COLLIDABLES, WORLD_SOLIDS, findStandableTopY, type CollisionBox, type SurfaceKind, type WorldSolidBox } from "@boomtown/world";
 import { DEFAULT_COMBAT, P0_WEAPON_IDS } from "./content.js";
 import type { BossPhaseConfig, CombatConfig } from "./content.js";
 
@@ -26,9 +29,48 @@ export { MOVEMENT };
 export const COMBAT = {
   GUARD_MAX_HP: 100,
   GUARD_EYE_HEIGHT_M: 1.55,
+  /** 兼容旧调试：躯干中心（实际命中由 BOSS_BODY_SPHERES 多球体组成） */
   BOSS_HIT_CENTER_Y_M: 2.4,
   BOSS_HIT_RADIUS_M: 2.6,
 } as const;
+
+/**
+ * Boss 身体命中体：按机械领主的人形体积拆成多个球体，覆盖头/胸/躯干/四肢/背部核心。
+ * 之前用一个 2.6m 大球，导致「看起来没打中也能命中」；
+ * 多球体让弹着点与模型轮廓一致，弱点球仍单独优先结算。
+ */
+const BOSS_BODY_SPHERES: ReadonlyArray<{
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+}> = [
+  { x: 0, y: 2.6, z: 0.05, radius: 1.25 },
+  { x: 0, y: 1.7, z: 0, radius: 1.0 },
+  { x: 0, y: 3.6, z: 0.05, radius: 0.95 },
+  { x: 0, y: 4.55, z: 0.15, radius: 0.72 },
+  { x: 1.0, y: 3.45, z: 0, radius: 0.6 },
+  { x: -1.0, y: 3.45, z: 0, radius: 0.6 },
+  { x: 1.3, y: 2.6, z: 0.05, radius: 0.45 },
+  { x: -1.3, y: 2.6, z: 0.05, radius: 0.45 },
+  { x: 0.65, y: 1.0, z: 0, radius: 0.5 },
+  { x: -0.65, y: 1.0, z: 0, radius: 0.5 },
+  { x: 0, y: 2.7, z: -0.75, radius: 0.65 },
+  { x: 0, y: 0.45, z: 0.1, radius: 0.45 },
+];
+
+/** 小怪总数上限（关卡初始 10 只 + Boss 两阶段各召唤 2 只），与客户端实例槽位一致。 */
+const MAX_MONSTERS = 14;
+
+/**
+ * Boss 移动碰撞集：忽略 1.5m 以下道具与细杆（路灯/树/长椅），只保留建筑与厚墙。
+ * 巨兽不应被脚边的小道具卡住；客户端必须使用同一份过滤规则。
+ */
+const BOSS_SOLID_BOXES = WORLD_SOLIDS.filter(
+  (box) =>
+    box.height > MOVEMENT.BOSS_STEP_OVER_M &&
+    !(box.maxX - box.minX < 0.9 && box.maxZ - box.minZ < 0.9),
+);
 
 type InputEvent = Extract<ClientEvent, { type: "input" }>;
 type SkillEvent = Extract<ClientEvent, { type: "skill" }>;
@@ -120,6 +162,18 @@ interface ActorState {
   grounded: boolean;
   /** 上一 tick 是否按住跳跃键，用于边沿检测（防止长按连跳）。 */
   jumpHeld: boolean;
+  /** 导弹技能冷却完成时间。 */
+  missileReadyAtMs: number;
+  /** 硬直结束时间；> now 时 Boss 无法移动/施法。 */
+  stunUntilMs: number;
+  /** 弱点累计的硬直值，达到阈值触发硬直。 */
+  stunMeter: number;
+  /** 最近一次核心命中的时间，用于硬直值延迟衰减。 */
+  stunLastHitAtMs: number;
+  /** 硬直免疫结束时间，防止连续锁死。 */
+  stunImmuneUntilMs: number;
+  /** 已触发过召唤的阶段编号，避免同一阶段重复召唤。 */
+  summonedPhases: number[];
 }
 
 /** 小怪状态机：巡逻 → 追击 → 攻击 → 返回。决策只在服务端 tick 内发生。 */
@@ -145,6 +199,19 @@ interface MonsterState {
   nextAttackAtMs: number;
   /** >0 表示已死亡，到点复活 */
   respawnAtMs: number;
+}
+
+/** Boss 追踪导弹：服务端权威积分，客户端只按快照渲染。 */
+interface MissileState {
+  id: string;
+  ownerId: string;
+  position: Vec3;
+  velocity: Vec3;
+  targetId: string | null;
+  /** 目标最后已知位置（目标死亡/断线后继续飞向此处） */
+  target: Vec3;
+  bornAtMs: number;
+  detonateAtMs: number;
 }
 
 interface SolidBox {
@@ -286,12 +353,13 @@ export function rayWallDistance(
   return hit === null ? null : hit.distance;
 }
 
-function raySphereDistance(
+/** 射线与球体的进/出距离；用于区分「躯干表面」与「躯干背面之后」。 */
+function raySphereRange(
   origin: Vec3,
   direction: Vec3,
   center: Vec3,
   radius: number,
-): number | null {
+): { near: number; far: number } | null {
   const offsetX = origin.x - center.x;
   const offsetY = origin.y - center.y;
   const offsetZ = origin.z - center.z;
@@ -303,9 +371,19 @@ function raySphereDistance(
   if (discriminant < 0) return null;
   const root = Math.sqrt(discriminant);
   const near = -projection - root;
-  if (near >= 0) return near;
   const far = -projection + root;
-  return far >= 0 ? 0 : null;
+  if (far < 0) return null;
+  return { near: Math.max(0, near), far };
+}
+
+function raySphereDistance(
+  origin: Vec3,
+  direction: Vec3,
+  center: Vec3,
+  radius: number,
+): number | null {
+  const range = raySphereRange(origin, direction, center, radius);
+  return range ? range.near : null;
 }
 
 function lookDirection(yaw: number, pitch: number): Vec3 {
@@ -322,6 +400,8 @@ export class ActorManager {
   private readonly monsters = new Map<string, MonsterState>();
   private readonly ammoCrateReadyAt = new Map<string, number>();
   private readonly weaponRackReadyAt = new Map<string, number>();
+  private readonly missiles = new Map<string, MissileState>();
+  private missileSeq = 0;
 
   constructor(private readonly config: CombatConfig = DEFAULT_COMBAT) {}
 
@@ -372,6 +452,8 @@ export class ActorManager {
     const actor = this.actors.get(playerId);
     if (!actor || actor.role !== ROLE.BOSS || actor.hp <= 0) return null;
     if (room.phase !== ROOM_PHASE.FIGHTING || room.bossId !== playerId) return null;
+    // 硬直期间不能施法，这是守卫打核心的回报窗口。
+    if (actor.stunUntilMs > nowMs) return null;
 
     // 同一时间只允许一个技能前摇，避免客户端连续按键叠加时间轴。
     if (actor.stompImpactAtMs !== null || actor.breathImpactAtMs !== null) {
@@ -427,7 +509,64 @@ export class ActorManager {
       };
     }
 
-    // 追踪导弹尚未实现
+    if (event.skill === BOSS_SKILL.MISSILES) {
+      const { missiles } = this.config;
+      if (nowMs < actor.missileReadyAtMs) return null;
+      actor.missileReadyAtMs = nowMs + Math.round(missiles.cooldownMs * cooldownMult);
+      const guards = [...this.actors.values()].filter(
+        (candidate) => candidate.role === ROLE.GUARD && candidate.hp > 0,
+      );
+      const fallback = this.aimDirection(actor, event.aim);
+      for (let index = 0; index < missiles.count; index += 1) {
+        const angle = actor.yaw + (Math.PI * 2 * index) / missiles.count;
+        // 出膛点必须在 Boss 躯干命中球之外，否则子弹会先判定命中 Boss。
+        const position: Vec3 = {
+          x: actor.position.x + Math.cos(angle) * 3.2,
+          y: actor.position.y + 3.4,
+          z: actor.position.z + Math.sin(angle) * 3.2,
+        };
+        const targetActor = guards.length > 0 ? guards[index % guards.length] : undefined;
+        const target: Vec3 = targetActor
+          ? { x: targetActor.position.x, y: targetActor.position.y + 1.1, z: targetActor.position.z }
+          : {
+              x: position.x + fallback.x * 30,
+              y: 1.1,
+              z: position.z + fallback.z * 30,
+            };
+        const dx = target.x - position.x;
+        const dy = target.y - position.y;
+        const dz = target.z - position.z;
+        const length = Math.hypot(dx, dy, dz) || 1;
+        const id = `${playerId}:missile:${++this.missileSeq}`;
+        this.missiles.set(id, {
+          id,
+          ownerId: playerId,
+          position,
+          velocity: {
+            x: (dx / length) * missiles.speed,
+            y: (dy / length) * missiles.speed,
+            z: (dz / length) * missiles.speed,
+          },
+          targetId: targetActor?.playerId ?? null,
+          target,
+          bornAtMs: nowMs,
+          detonateAtMs: nowMs + missiles.lifetimeMs,
+        });
+      }
+      return {
+        type: "skill_started",
+        casterId: playerId,
+        skill: event.skill,
+        startedAtMs: nowMs,
+        windupEndsAtMs: nowMs,
+        effectEndsAtMs: nowMs + missiles.lifetimeMs,
+        cooldownEndsAtMs: actor.missileReadyAtMs,
+        origin,
+        aim: fallback,
+        range: 60,
+      };
+    }
+
     return null;
   }
 
@@ -525,8 +664,9 @@ export class ActorManager {
         event.type === "phase_changed" &&
         event.phase !== ROOM_PHASE.FIGHTING
       ) {
-        // 非战斗阶段清场，避免守卫视角里残留上一回合的小怪
+        // 非战斗阶段清场，避免守卫视角里残留上一回合的小怪/导弹
         this.monsters.clear();
+        this.missiles.clear();
       } else if (event.type === "player_respawned") {
         const actor = this.actors.get(event.playerId);
         if (actor) this.resetActor(actor, room);
@@ -588,6 +728,12 @@ export class ActorManager {
         velY: 0,
         grounded: true,
         jumpHeld: false,
+        missileReadyAtMs: 0,
+        stunUntilMs: 0,
+        stunMeter: 0,
+        stunLastHitAtMs: 0,
+        stunImmuneUntilMs: 0,
+        summonedPhases: [],
       };
       this.resetActor(actor, room);
       this.actors.set(player.id, actor);
@@ -638,52 +784,129 @@ export class ActorManager {
         }
       }
 
+      // 硬直结束时清空字段，保证快照语义恒为「>0 即正在硬直」。
+      if (
+        actor.role === ROLE.BOSS &&
+        actor.stunUntilMs > 0 &&
+        nowMs >= actor.stunUntilMs
+      ) {
+        actor.stunUntilMs = 0;
+      }
+
+      // 硬直值延迟衰减：停火一段时间后自动回落，避免长期残留在临界值。
+      if (
+        actor.role === ROLE.BOSS &&
+        actor.stunMeter > 0 &&
+        actor.stunUntilMs <= nowMs &&
+        nowMs - actor.stunLastHitAtMs > this.config.stun.decayDelayMs
+      ) {
+        actor.stunMeter = Math.max(
+          0,
+          actor.stunMeter - this.config.stun.decayPerSec * dt,
+        );
+      }
+
       if (!actor.input || nowMs - actor.lastInputAtMs > MOVEMENT.INPUT_TIMEOUT_MS) {
         this.stop(actor);
         // 输入断流时仍要让角色把重力走完，避免悬停在空中。
-        this.stepVertical(actor, dt);
+        this.stepVertical(actor, dt, nowMs);
         continue;
       }
 
       const isBoss = actor.role === ROLE.BOSS;
+      // 硬直：Boss 原地瘫痪，期间无法移动、跳跃或施法。
+      const stunned = isBoss && actor.stunUntilMs > nowMs;
       const sprinting =
         !isBoss && (actor.input.buttons & INPUT_BUTTON.SPRINT) !== 0;
       const phaseMoveMult = isBoss ? this.phaseFor(actor).config.moveSpeedMult : 1;
-      const speed =
-        (isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS) *
-        (sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1) *
-        phaseMoveMult;
+      const speed = stunned
+        ? 0
+        : (isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS) *
+          (sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1) *
+          phaseMoveMult;
       const radius = isBoss ? MOVEMENT.BOSS_RADIUS_M : MOVEMENT.GUARD_RADIUS_M;
-      const nextX = this.clampToWorld(
-        actor.position.x + actor.input.move.x * speed * dt,
+      const solidBoxes = isBoss ? BOSS_SOLID_BOXES : SOLID_BOXES;
+      // 异常重叠保护：出生/传送/贴角残留时先推出实心体，避免原地卡死。
+      if (
+        this.isBlocked(
+          actor.position.x,
+          actor.position.z,
+          radius,
+          actor.position.y,
+          solidBoxes,
+        )
+      ) {
+        const fixed = depenetrateCircle(
+          actor.position.x,
+          actor.position.z,
+          radius,
+          solidBoxes,
+          actor.position.y,
+        );
+        actor.position.x = this.clampToWorld(
+          fixed.x,
+          radius,
+          TOWN_SQUARE.world.area.width / 2,
+        );
+        actor.position.z = this.clampToWorld(
+          fixed.z,
+          radius,
+          TOWN_SQUARE.world.area.depth / 2,
+        );
+      }
+      // CS 风格水平运动：地面摩擦 + 加速度上限，空中保留动量、只留极弱修正。
+      // 与服务端/客户端共用 accelerateHorizontal，保证预测与权威逐字一致。
+      const nextVel = accelerateHorizontal(
+        { x: actor.velocity.x, z: actor.velocity.z },
+        actor.input.move,
+        speed,
+        actor.grounded,
+        dt,
+      );
+      const desiredX = actor.position.x + nextVel.x * dt;
+      const desiredZ = actor.position.z + nextVel.z * dt;
+      const clampedX = this.clampToWorld(
+        desiredX,
         radius,
         TOWN_SQUARE.world.area.width / 2,
       );
-      const nextZ = this.clampToWorld(
-        actor.position.z + actor.input.move.z * speed * dt,
+      const clampedZ = this.clampToWorld(
+        desiredZ,
         radius,
         TOWN_SQUARE.world.area.depth / 2,
       );
       // 阻挡判定带当前高度：站在屋顶/箱顶上时，不再被脚下的墙体或箱子卡住。
-      const resolvedX = this.isBlocked(nextX, actor.position.z, radius, actor.position.y)
-        ? actor.position.x
-        : nextX;
-      const resolvedZ = this.isBlocked(resolvedX, nextZ, radius, actor.position.y)
-        ? actor.position.z
-        : nextZ;
+      // resolvePlanarMove 内建轴向滑动与绕角辅助，贴住箱子角时不会完全停死。
+      const move = resolvePlanarMove(
+        actor.position.x,
+        actor.position.z,
+        clampedX - actor.position.x,
+        clampedZ - actor.position.z,
+        (candidateX, candidateZ) =>
+          this.isBlocked(
+            candidateX,
+            candidateZ,
+            radius,
+            actor.position.y,
+            solidBoxes,
+          ),
+      );
+      // 撞墙或撞地图边界时该轴速度归零，避免贴墙持续蓄速
+      if (move.hitX || clampedX !== desiredX) nextVel.x = 0;
+      if (move.hitZ || clampedZ !== desiredZ) nextVel.z = 0;
 
       actor.velocity = {
-        x: (resolvedX - actor.position.x) / dt,
+        x: nextVel.x,
         y: 0,
-        z: (resolvedZ - actor.position.z) / dt,
+        z: nextVel.z,
       };
-      actor.position.x = resolvedX;
-      actor.position.z = resolvedZ;
+      actor.position.x = move.x;
+      actor.position.z = move.z;
       actor.yaw = actor.input.yaw;
       actor.pitch = actor.input.pitch;
 
       // 垂直方向：跳跃边沿 + 重力 + 落地 + 走出边缘坠落（服务端权威）。
-      this.stepVertical(actor, dt);
+      this.stepVertical(actor, dt, nowMs);
       actor.velocity.y = actor.velY;
 
       if (room.phase === ROOM_PHASE.FIGHTING) {
@@ -695,6 +918,9 @@ export class ActorManager {
         }
       }
     }
+
+    // 导弹飞行、追踪与结算：在玩家开火（拦截）之后推进。
+    this.stepMissiles(players, nowMs, outcome);
 
     // AI 小怪在玩家移动之后决策：追击 / 攻击 / 脱战返回。
     this.tickMonsters(room, players, nowMs, outcome);
@@ -726,6 +952,9 @@ export class ActorManager {
           hpRatio: boss.maxHp > 0 ? boss.hp / boss.maxHp : 0,
           atMs: nowMs,
         });
+        // 阶段配置声明 mobSummon 时，召唤小怪强化场面压力。
+        const phaseConfig = this.config.bossPhases[nextPhase - 1];
+        if (phaseConfig?.mobSummon) this.summonMinions(boss, nextPhase);
       }
     }
 
@@ -748,12 +977,12 @@ export class ActorManager {
           hp: actor.hp,
           maxHp: actor.maxHp,
           weapon: actor.weapon,
-          weaponName: this.config.weapons[actor.weapon]?.name ?? actor.weapon,
           magazine: ammo?.magazine ?? 0,
           reserve: ammo?.reserve ?? null,
           reloadingUntilMs: actor.reloadingUntilMs,
           bossPhase: actor.role === ROLE.BOSS ? actor.bossPhase : 1,
           burnUntilMs: actor.burnUntilMs > 0 ? actor.burnUntilMs : 0,
+          stunnedUntilMs: actor.stunUntilMs > 0 ? actor.stunUntilMs : 0,
         };
       });
 
@@ -771,15 +1000,23 @@ export class ActorManager {
         hp: monster.hp,
         maxHp: monster.maxHp,
         weapon: "pistol" as WeaponId,
-        weaponName: "小怪",
         magazine: 0,
         reserve: null,
         reloadingUntilMs: 0,
         bossPhase: 1,
         burnUntilMs: 0,
+        stunnedUntilMs: 0,
       }));
 
     return [...players, ...monsters];
+  }
+
+  /** 飞行中的导弹快照；空数组表示当前没有导弹。 */
+  getMissiles(): Array<{ id: string; position: Vec3 }> {
+    return [...this.missiles.values()].map((missile) => ({
+      id: missile.id,
+      position: { ...missile.position },
+    }));
   }
 
   private tryFire(
@@ -792,9 +1029,16 @@ export class ActorManager {
     if (actor.reloadingUntilMs > 0 || nowMs < actor.nextFireAtMs) return;
     const weapon = this.config.weapons[actor.weapon];
     const ammo = actor.ammo.get(actor.weapon);
-    if (!weapon || !ammo || ammo.magazine <= 0) return;
+    if (!weapon || !ammo) return;
+    // 空仓仍按住开火时直接进入换弹；备弹耗尽则保持空仓（干火无反馈）。
+    if (ammo.magazine <= 0) {
+      this.startReload(actor, nowMs);
+      return;
+    }
 
     ammo.magazine -= 1;
+    // 打空即自动换弹：客户端由快照里的 reloadingUntilMs 驱动动画与机械音。
+    if (ammo.magazine <= 0) this.startReload(actor, nowMs);
     actor.nextFireAtMs = nowMs + 60_000 / weapon.rpm;
 
     const origin: Vec3 = {
@@ -808,20 +1052,49 @@ export class ActorManager {
     let distance = weapon.range;
     let hit: ActorState | null = null;
     let hitMonster: MonsterState | null = null;
+    let hitMissile: MissileState | null = null;
+    let hitZone: "body" | "head" | "core" | "missile" | undefined;
+    let damageMult = 1;
+    let stunContribution = 0;
     if (target && target.hp > 0) {
-      const hitDistance = raySphereDistance(
-        origin,
-        direction,
-        {
-          x: target.position.x,
-          y: target.position.y + COMBAT.BOSS_HIT_CENTER_Y_M,
-          z: target.position.z,
-        },
-        COMBAT.BOSS_HIT_RADIUS_M,
-      );
-      if (hitDistance !== null && hitDistance <= weapon.range) {
-        distance = hitDistance;
+      // 多球体身体命中：取最近的一个球面作为弹着点，尽量贴合模型轮廓。
+      let bodyFar: number | null = null;
+      for (const sphere of BOSS_BODY_SPHERES) {
+        const range = raySphereRange(
+          origin,
+          direction,
+          this.weakpointPosition(target, sphere),
+          sphere.radius,
+        );
+        if (!range || range.near > weapon.range) continue;
+        if (range.near < distance) {
+          distance = range.near;
+          hit = target;
+          hitZone = "body";
+          damageMult = 1;
+          stunContribution = 0;
+        }
+        bodyFar = bodyFar === null ? range.far : Math.max(bodyFar, range.far);
+      }
+      // 弱点优先：瞄到头/核心就算命中弱点，即使躯干表面更近。
+      // 但弱点必须在身体远侧表面之前，禁止隔着身体打背后的核心。
+      let bestWeakpoint: { distance: number; index: number } | null = null;
+      for (const [index, weakpoint] of this.config.weakpoints.entries()) {
+        const point = this.weakpointPosition(target, weakpoint.offset);
+        const range = raySphereRange(origin, direction, point, weakpoint.radius);
+        if (!range || range.near > weapon.range) continue;
+        if (bodyFar !== null && range.near > bodyFar + 0.01) continue;
+        if (!bestWeakpoint || range.near < bestWeakpoint.distance) {
+          bestWeakpoint = { distance: range.near, index };
+        }
+      }
+      if (bestWeakpoint) {
+        const weakpoint = this.config.weakpoints[bestWeakpoint.index]!;
+        distance = bestWeakpoint.distance;
         hit = target;
+        hitZone = weakpoint.id === "head" ? "head" : "core";
+        damageMult = weakpoint.damageMult;
+        stunContribution = weakpoint.stunContribution;
       }
     }
 
@@ -845,6 +1118,30 @@ export class ActorManager {
       }
     }
 
+    // 可拦截导弹：与角色共用一条弹道，最近命中优先。
+    for (const missile of this.missiles.values()) {
+      const missileDistance = raySphereDistance(
+        origin,
+        direction,
+        missile.position,
+        this.config.missiles.radius,
+      );
+      if (
+        missileDistance === null ||
+        missileDistance > weapon.range ||
+        missileDistance >= distance
+      ) {
+        continue;
+      }
+      distance = missileDistance;
+      hit = null;
+      hitMonster = null;
+      hitMissile = missile;
+      hitZone = "missile";
+      damageMult = 1;
+      stunContribution = 0;
+    }
+
     const wallHit = rayWallHit(origin, direction, weapon.range);
     let hitNormal: Vec3 | undefined;
     let hitSurface: "concrete" | "wood" | "metal" | "grass" | "fabric" | "plastic" | "stone" | undefined;
@@ -852,14 +1149,71 @@ export class ActorManager {
       distance = wallHit.distance;
       hit = null;
       hitMonster = null;
+      hitMissile = null;
+      hitZone = undefined;
       hitNormal = wallHit.normal;
       hitSurface = wallHit.surfaceKind as typeof hitSurface;
     }
 
+    // 地面 y=0：碰撞体列表里没有地板，朝地面射击必须单独求交，
+    // 否则街道上不会出现弹孔/火花（广场 12m 内是石板，外面是草地）。
+    if (direction.y < -1e-4) {
+      const groundDistance = -origin.y / direction.y;
+      if (groundDistance > 0 && groundDistance < distance) {
+        distance = groundDistance;
+        hit = null;
+        hitMonster = null;
+        hitMissile = null;
+        hitZone = undefined;
+        const px = origin.x + direction.x * groundDistance;
+        const pz = origin.z + direction.z * groundDistance;
+        hitNormal = { x: 0, y: 1, z: 0 };
+        hitSurface = Math.hypot(px, pz) <= 12 ? "stone" : "grass";
+      }
+    }
+
     let damage = 0;
-    if (hit) {
-      damage = weapon.damage;
+    if (hitMissile) {
+      this.missiles.delete(hitMissile.id);
+      outcome.events.push({
+        type: "missile_detonated",
+        missileId: hitMissile.id,
+        position: { ...hitMissile.position },
+        radius: this.config.missiles.radius,
+        intercepted: true,
+        atMs: nowMs,
+      });
+    } else if (hit) {
+      const stunned = hit.stunUntilMs > nowMs;
+      damage = Math.round(
+        weapon.damage *
+          damageMult *
+          (stunned ? this.config.stun.damageTakenMult : 1),
+      );
       hit.hp = Math.max(0, hit.hp - damage);
+      // 带 stunContribution 的弱点累积硬直；硬直期间免疫，结束后有免疫期，避免连续锁死。
+      if (stunContribution > 0 && hit.hp > 0) {
+        hit.stunMeter += weapon.damage * stunContribution;
+        hit.stunLastHitAtMs = nowMs;
+        if (
+          hit.stunMeter >= this.config.stun.threshold &&
+          nowMs >= hit.stunImmuneUntilMs
+        ) {
+          const stun = this.config.stun;
+          hit.stunMeter = 0;
+          hit.stunUntilMs = nowMs + stun.durationMs;
+          hit.stunImmuneUntilMs = hit.stunUntilMs + stun.immunityMs;
+          // 硬直打断当前技能前摇
+          hit.stompImpactAtMs = null;
+          hit.breathImpactAtMs = null;
+          outcome.events.push({
+            type: "boss_stunned",
+            bossId: hit.playerId,
+            untilMs: hit.stunUntilMs,
+            atMs: nowMs,
+          });
+        }
+      }
       if (hit.hp <= 0) outcome.bossDefeated = true;
     } else if (hitMonster) {
       damage = weapon.damage;
@@ -886,7 +1240,24 @@ export class ActorManager {
       atMs: nowMs,
       hitNormal,
       hitSurface,
+      ...(hitZone ? { hitZone } : {}),
     });
+  }
+
+  /** Boss 局部偏移 → 世界坐标（x=右、y=上、z=前；服务端前向为 -Z）。 */
+  private weakpointPosition(
+    boss: ActorState,
+    offset: { x: number; y: number; z: number },
+  ): Vec3 {
+    const forwardX = -Math.sin(boss.yaw);
+    const forwardZ = -Math.cos(boss.yaw);
+    const rightX = Math.cos(boss.yaw);
+    const rightZ = -Math.sin(boss.yaw);
+    return {
+      x: boss.position.x + rightX * offset.x + forwardX * offset.z,
+      y: boss.position.y + offset.y,
+      z: boss.position.z + rightZ * offset.x + forwardZ * offset.z,
+    };
   }
 
   private resolveStomp(
@@ -981,6 +1352,214 @@ export class ActorManager {
     }
   }
 
+  /* --------------------------- Boss 导弹 --------------------------- */
+
+  /** 导弹飞行一步：追踪目标、撞墙/落地/直击/超时后爆炸。 */
+  private stepMissiles(
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+    outcome: CombatOutcome,
+  ): void {
+    if (this.missiles.size === 0) return;
+    const dt = 1 / PROTOCOL.TICK_RATE;
+    const config = this.config.missiles;
+
+    for (const missile of [...this.missiles.values()]) {
+      const targetActor = missile.targetId
+        ? this.actors.get(missile.targetId)
+        : undefined;
+      if (targetActor && targetActor.role === ROLE.GUARD && targetActor.hp > 0) {
+        missile.target = {
+          x: targetActor.position.x,
+          y: targetActor.position.y + 1.1,
+          z: targetActor.position.z,
+        };
+      }
+
+      // 转向：指数收敛到目标方向，保留弧线追踪手感。
+      const dx = missile.target.x - missile.position.x;
+      const dy = missile.target.y - missile.position.y;
+      const dz = missile.target.z - missile.position.z;
+      const length = Math.hypot(dx, dy, dz);
+      if (length > 1e-4) {
+        const steer = 1 - Math.exp(-config.turnRate * dt);
+        missile.velocity.x += ((dx / length) * config.speed - missile.velocity.x) * steer;
+        missile.velocity.y += ((dy / length) * config.speed - missile.velocity.y) * steer;
+        missile.velocity.z += ((dz / length) * config.speed - missile.velocity.z) * steer;
+      }
+
+      const stepX = missile.velocity.x * dt;
+      const stepY = missile.velocity.y * dt;
+      const stepZ = missile.velocity.z * dt;
+      const stepLength = Math.hypot(stepX, stepY, stepZ);
+      if (stepLength <= 1e-5) {
+        this.detonateMissile(missile, { ...missile.position }, players, nowMs, outcome, false);
+        continue;
+      }
+
+      // 撞墙：沿本帧位移做射线，命中点即爆炸点。
+      const wallHit = rayWallHit(
+        missile.position,
+        { x: stepX / stepLength, y: stepY / stepLength, z: stepZ / stepLength },
+        stepLength,
+      );
+      if (wallHit !== null) {
+        this.detonateMissile(
+          missile,
+          {
+            x: missile.position.x + (stepX / stepLength) * wallHit.distance,
+            y: missile.position.y + (stepY / stepLength) * wallHit.distance,
+            z: missile.position.z + (stepZ / stepLength) * wallHit.distance,
+          },
+          players,
+          nowMs,
+          outcome,
+          false,
+        );
+        continue;
+      }
+
+      missile.position = {
+        x: missile.position.x + stepX,
+        y: missile.position.y + stepY,
+        z: missile.position.z + stepZ,
+      };
+
+      // 落地或直击守卫 → 原地爆炸；到达寿命同样爆炸。
+      let touched = missile.position.y <= 0.2;
+      if (!touched) {
+        for (const guard of this.actors.values()) {
+          if (guard.role !== ROLE.GUARD || guard.hp <= 0) continue;
+          const dist = Math.hypot(
+            guard.position.x - missile.position.x,
+            guard.position.y + 1.1 - missile.position.y,
+            guard.position.z - missile.position.z,
+          );
+          if (dist <= 0.95) {
+            touched = true;
+            break;
+          }
+        }
+      }
+      if (touched || nowMs >= missile.detonateAtMs) {
+        this.detonateMissile(
+          missile,
+          { ...missile.position, y: Math.max(0.2, missile.position.y) },
+          players,
+          nowMs,
+          outcome,
+          false,
+        );
+      }
+    }
+  }
+
+  /** 导弹爆炸：按距离衰减结算溅射伤害，并广播爆炸表现。 */
+  private detonateMissile(
+    missile: MissileState,
+    position: Vec3,
+    players: Map<string, RoomSnapshot["players"][number]>,
+    nowMs: number,
+    outcome: CombatOutcome,
+    intercepted: boolean,
+  ): void {
+    this.missiles.delete(missile.id);
+    const config = this.config.missiles;
+    const owner = this.actors.get(missile.ownerId);
+    const damageMult = owner ? (this.phaseFor(owner).config.damageMult ?? 1) : 1;
+    let hits = 0;
+
+    if (!intercepted) {
+      for (const target of this.actors.values()) {
+        if (target.role !== ROLE.GUARD || target.hp <= 0) continue;
+        const player = players.get(target.playerId);
+        if (!player || !player.alive || player.connection !== "connected") continue;
+        if (player.protectedUntilMs > nowMs) continue;
+        const distance = Math.hypot(
+          target.position.x - position.x,
+          target.position.y + 1.1 - position.y,
+          target.position.z - position.z,
+        );
+        if (distance > config.splashRadius) continue;
+        const falloff =
+          1 - (distance / config.splashRadius) * (1 - config.edgeDamageMult);
+        const damage = Math.max(
+          1,
+          Math.round(config.directDamage * falloff * damageMult),
+        );
+        target.hp = Math.max(0, target.hp - damage);
+        hits += 1;
+        if (target.hp <= 0) {
+          target.hp = 0;
+          this.stop(target);
+          outcome.killedGuards.push(target.playerId);
+        }
+      }
+    }
+
+    outcome.skillHits += hits;
+    outcome.events.push({
+      type: "missile_detonated",
+      missileId: missile.id,
+      position,
+      radius: config.splashRadius,
+      intercepted,
+      atMs: nowMs,
+    });
+  }
+
+  /** 阶段推进时召唤小怪：围绕 Boss 出生，受总数上限约束。 */
+  private summonMinions(boss: ActorState, phase: number): void {
+    if (boss.summonedPhases.includes(phase)) return;
+    boss.summonedPhases.push(phase);
+    const count = Math.min(2, MAX_MONSTERS - this.monsters.size);
+    const halfWidth = TOWN_SQUARE.world.area.width / 2;
+    const halfDepth = TOWN_SQUARE.world.area.depth / 2;
+
+    for (let index = 0; index < count; index += 1) {
+      const angle = (Math.PI * 2 * index) / Math.max(1, count) + phase * 1.7;
+      const home: Vec3 = {
+        x: this.clampToWorld(
+          boss.position.x + Math.cos(angle) * 6,
+          MONSTER.RADIUS_M,
+          halfWidth,
+        ),
+        y: 0,
+        z: this.clampToWorld(
+          boss.position.z + Math.sin(angle) * 6,
+          MONSTER.RADIUS_M,
+          halfDepth,
+        ),
+      };
+      const patrol: Vec3[] = [0, 1, 2, 3].map((step) => {
+        const ring = (Math.PI * 2 * step) / 4 + angle;
+        return {
+          x: home.x + Math.cos(ring) * MONSTER.PATROL_RADIUS_M,
+          y: 0,
+          z: home.z + Math.sin(ring) * MONSTER.PATROL_RADIUS_M,
+        };
+      });
+      const id = `monster:summon:${phase}:${index}`;
+      this.monsters.set(id, {
+        id,
+        spawnerId: `summon:${phase}`,
+        home,
+        patrol,
+        patrolIndex: index % patrol.length,
+        position: { ...home },
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw: Math.atan2(home.x, home.z),
+        hp: MONSTER.MAX_HP,
+        maxHp: MONSTER.MAX_HP,
+        mode: "patrol",
+        targetId: null,
+        lastSeenAtMs: 0,
+        nextAttackAtMs: 0,
+        respawnAtMs: 0,
+      });
+    }
+  }
+
   /** 当前血量比例对应的阶段编号与配置。 */
   private phaseFor(actor: ActorState): { index: number; config: BossPhaseConfig } {
     const phases = this.config.bossPhases;
@@ -1026,6 +1605,7 @@ export class ActorManager {
   /** 回合开始按地图 spawners 配置生成小怪：数量与位置完全由关卡数据驱动。 */
   private spawnMonsters(): void {
     this.monsters.clear();
+    this.missiles.clear();
     for (const spawner of TOWN_SQUARE.gameLayer.spawners) {
       const count = Math.max(1, spawner.count);
       for (let index = 0; index < count; index += 1) {
@@ -1243,6 +1823,26 @@ export class ActorManager {
 
     this.turnMonster(monster, target, dt);
     const radius = MONSTER.RADIUS_M;
+    // 贴角/出生重叠时先推出，避免小怪被建筑角永久卡住。
+    if (this.isBlocked(monster.position.x, monster.position.z, radius, monster.position.y)) {
+      const fixed = depenetrateCircle(
+        monster.position.x,
+        monster.position.z,
+        radius,
+        SOLID_BOXES,
+        monster.position.y,
+      );
+      monster.position.x = this.clampToWorld(
+        fixed.x,
+        radius,
+        TOWN_SQUARE.world.area.width / 2,
+      );
+      monster.position.z = this.clampToWorld(
+        fixed.z,
+        radius,
+        TOWN_SQUARE.world.area.depth / 2,
+      );
+    }
     const step = speed * dt;
     const nextX = this.clampToWorld(
       monster.position.x + (dx / distance) * step,
@@ -1301,6 +1901,9 @@ export class ActorManager {
     if (!player) return;
     actor.role = player.role;
     actor.position = this.spawnPosition(actor.playerId, player.role, room);
+    // 出生朝向：Boss 面朝广场（+Z），守卫面朝 Boss（-Z），核心弱点在 Boss 背后。
+    actor.yaw = player.role === ROLE.BOSS ? Math.PI : 0;
+    actor.pitch = 0;
     actor.maxHp =
       player.role === ROLE.BOSS
         ? Math.round(this.config.bossHp * balance.hpFactor)
@@ -1331,6 +1934,12 @@ export class ActorManager {
     actor.velY = 0;
     actor.grounded = true;
     actor.jumpHeld = false;
+    actor.missileReadyAtMs = 0;
+    actor.stunUntilMs = 0;
+    actor.stunMeter = 0;
+    actor.stunLastHitAtMs = 0;
+    actor.stunImmuneUntilMs = 0;
+    actor.summonedPhases = [];
     this.stop(actor);
   }
 
@@ -1361,9 +1970,12 @@ export class ActorManager {
    * 垂直运动：跳跃边沿、重力、落地与边缘坠落。
    * 站立检测复用 world 包的 findStandableTopY，与客户端预测同源。
    */
-  private stepVertical(actor: ActorState, dt: number): void {
+  private stepVertical(actor: ActorState, dt: number, nowMs: number): void {
+    const stunned = actor.role === ROLE.BOSS && actor.stunUntilMs > nowMs;
     const jumpPressed =
-      actor.input !== null && (actor.input.buttons & INPUT_BUTTON.JUMP) !== 0;
+      !stunned &&
+      actor.input !== null &&
+      (actor.input.buttons & INPUT_BUTTON.JUMP) !== 0;
     if (jumpPressed && !actor.jumpHeld && actor.grounded && actor.hp > 0) {
       actor.velY = MOVEMENT.JUMP_SPEED_MPS;
       actor.grounded = false;
@@ -1393,12 +2005,14 @@ export class ActorManager {
       return;
     }
 
-    // 下落：检测本 tick 是否穿过某块可站立顶面（带宽防穿透）
+    // 下落：检测本 tick 是否穿过某块顶面（带宽防穿透）。
+    // 上限带 STAND_TOLERANCE：水平碰撞允许脚底在顶面 12cm 内进入 footprint，
+    // 落地判定必须同样宽容，否则会掉进道具内部被卡住。
     const landedTop = findStandableTopY(
       actor.position.x,
       actor.position.z,
       nextY - 0.05,
-      prevY + 0.05,
+      prevY + MOVEMENT.STAND_TOLERANCE_M + 1e-3,
     );
     if (nextY <= 0) {
       actor.position.y = 0;
@@ -1417,7 +2031,13 @@ export class ActorManager {
    * 平面阻挡判定。带 baseY：只有比当前高度更高的障碍才阻挡，
    * 因此站在屋顶/箱顶上时不会被脚下的墙体或箱子卡住。
    */
-  private isBlocked(x: number, z: number, radius: number, baseY = 0): boolean {
+  private isBlocked(
+    x: number,
+    z: number,
+    radius: number,
+    baseY = 0,
+    boxes: readonly WorldSolidBox[] = SOLID_BOXES,
+  ): boolean {
     const halfWidth = TOWN_SQUARE.world.area.width / 2;
     const halfDepth = TOWN_SQUARE.world.area.depth / 2;
     if (
@@ -1428,14 +2048,16 @@ export class ActorManager {
     ) {
       return true;
     }
-    return SOLID_BOXES.some(
-      (box) =>
-        box.height > baseY + MOVEMENT.STAND_TOLERANCE_M &&
-        x + radius > box.minX &&
-        x - radius < box.maxX &&
-        z + radius > box.minZ &&
-        z - radius < box.maxZ,
-    );
+    // 圆 vs AABB：角点按真实圆弧处理，贴墙/绕角时不会再被方形碰撞盒卡住。
+    for (const box of boxes) {
+      if (box.height <= baseY + MOVEMENT.STAND_TOLERANCE_M) continue;
+      const nearestX = Math.max(box.minX, Math.min(x, box.maxX));
+      const nearestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
+      const dx = x - nearestX;
+      const dz = z - nearestZ;
+      if (dx * dx + dz * dz < radius * radius) return true;
+    }
+    return false;
   }
 
   private stop(actor: ActorState): void {

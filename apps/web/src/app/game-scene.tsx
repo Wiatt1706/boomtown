@@ -9,8 +9,14 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { SSAOPass } from "three/examples/jsm/postprocessing/SSAOPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
-import type { ActorSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
-import { MOVEMENT, PROTOCOL } from "@boomtown/shared";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import type { ActorSnapshot, MissileSnapshot, RoomSnapshot, Vec3 } from "@boomtown/shared";
+import {
+  MOVEMENT,
+  accelerateHorizontal,
+  depenetrateCircle,
+  resolvePlanarMove,
+} from "@boomtown/shared";
 import { TOWN_SQUARE, WORLD_SOLIDS, buildBuildingWalls, findStandableTopY, getBuildingBounds } from "@boomtown/world";
 import type {
   BuildingBounds,
@@ -21,7 +27,7 @@ import type {
 } from "@boomtown/world";
 import type { LookState } from "./game-network";
 import { gameAudio } from "./audio";
-import { usePropModel, useStaticModel } from "./assets";
+import { usePropModel, useStaticModel, preloadAllModels } from "./assets";
 import {
   QUALITY_LABELS,
   QUALITY_PRESETS,
@@ -32,36 +38,63 @@ import {
   useGameSettings,
   type QualityTier,
 } from "./settings";
-import { weaponVisual } from "./weapons";
 import {
   awningTexture,
-  cloudTexture,
   createRng,
   createTerrainMaterial,
   grainTexture,
   plazaTexture,
-  scatterPoints,
   signTexture,
-  decalTexture,
   woodTexture,
 } from "./procedural";
+import { Vegetation } from "./scene/vegetation";
+import { BossVisual, CharacterInstancer, GuardAvatars, WeaponModel, type SnapshotFrame } from "./scene/characters";
+import {
+  Effect,
+  type BreathWarningState,
+  type HitSparkState,
+  type MissileBlastState,
+  type ShotTracerState,
+  type StompWarningState,
+} from "./scene/effects";
+
+export type {
+  BreathWarningState,
+  HitSparkState,
+  MissileBlastState,
+  ShotTracerState,
+  StompWarningState,
+} from "./scene/effects";
 
 const BUILDINGS = TOWN_SQUARE.world.buildings;
 
 /** 眼位高度：与服务端 COMBAT.GUARD_EYE_HEIGHT_M 对齐，准心与弹道同源。 */
 const EYE_HEIGHT = 1.55;
 const ADS_FOV_SCALE = 0.64;
-const SPRINT_FOV_ADD = 6;
+const SPRINT_FOV_ADD = 4;
 /** Walk Bob 参数（第一人称：幅度比第三人称更克制，避免镜头抖动） */
-const BOB_SPEED_WALK = 8;      // Hz（走路 bob 频率）
-const BOB_SPEED_SPRINT = 10;   // Hz（冲刺更快的 bob 频率）
-const BOB_HEIGHT_WALK = 0.02;  // 走路上下摆（米，第一人称取克制值）
-const BOB_HEIGHT_SPRINT = 0.032;// 冲刺上下摆
-const BOB_LATERAL_WALK = 0.01; // 走路左右摆
-const BOB_LATERAL_SPRINT = 0.018;
-/** 武器后坐弹簧（刚度/阻尼），冲量来自 weapons.ts 的单发参数 */
-const RECOIL_STIFFNESS = 170;
-const RECOIL_DAMPING = 20;
+const BOB_SPEED_WALK = 1.9;    // Hz（走路 bob 频率，约合 1.9 步/秒）
+const BOB_SPEED_SPRINT = 2.6;  // Hz（冲刺 bob 频率，约合 2.6 步/秒）
+const BOB_HEIGHT_WALK = 0.016; // 走路上下摆（米，第一人称取克制值）
+const BOB_HEIGHT_SPRINT = 0.024;// 冲刺上下摆
+const BOB_LATERAL_WALK = 0.008;// 走路左右摆
+const BOB_LATERAL_SPRINT = 0.014;
+/** 落地音效的最小下落速度：小台阶/短距离掉落不触发，避免频繁“咚咚”声 */
+const LAND_SOUND_MIN_VY = -3;
+/**
+ * Boss 第三人称相机（参考主流越肩视角）：
+ * - 远距 + 右肩偏移：巨兽身体偏左，屏幕中心留给准心与前方目标；
+ * - 相机高度随俯仰自适应：低头时抬高，抬头时保持基础高度，巨兽不会掉出画面；
+ * - 被建筑遮挡时快速收镜（不穿墙），离开遮挡后缓慢拉回，避免镜头忽远忽近。
+ */
+const BOSS_CAM_DISTANCE = 15.5;
+const BOSS_CAM_PIVOT_HEIGHT = 3.4;
+const BOSS_CAM_BASE_HEIGHT = 2.6;
+const BOSS_CAM_SHOULDER = 1.15;
+const BOSS_CAM_MIN_DISTANCE = 4;
+const BOSS_CAM_LERP = 11;
+const BOSS_CAM_COLLIDE_LERP = 34;
+const BOSS_CAM_FOV_BONUS = 6;
 /** ADS 过渡速率 */
 const ADS_FOV_LERP = 14;
 const SPRINT_FOV_LERP = 5;
@@ -73,9 +106,6 @@ const VIEWMODEL_ADS = { x: 0.16, y: -0.5, z: -1.12 };
 const VIEWMODEL_SCALE = 1.8;
 /** 武器模型建模朝 +Z，第一人称需要转半圈让枪口朝相机前方 */
 const VIEWMODEL_YAW_OFFSET = Math.PI;
-/** 枪口在相机局部坐标中的位置（与 WeaponModel 的 muzzle 局部点 + 1.8 缩放对齐） */
-const MUZZLE_OFFSET_HIP = new THREE.Vector3(0.3, -0.393, -2.216);
-const MUZZLE_OFFSET_ADS = new THREE.Vector3(0.16, -0.473, -2.236);
 
 const WORLD_HALF_WIDTH = TOWN_SQUARE.world.area.width / 2;
 const WORLD_HALF_DEPTH = TOWN_SQUARE.world.area.depth / 2;
@@ -88,7 +118,6 @@ const PLAZA_TEX = (() => {
   return texture;
 })();
 const WOOD_TEX = woodTexture();
-const CLOUD_TEX = cloudTexture();
 /** 墙面/屋顶颗粒：与调色板颜色相乘，弱化纯色块感 */
 const GRAIN_TEX = (() => {
   const texture = grainTexture();
@@ -101,7 +130,20 @@ const GRAIN_TEX = (() => {
  * 世界边界 + 建筑 AABB。客户端预测必须做同样的阻挡，
  * 否则贴墙时本地位置会穿进建筑、偏差持续累积、被服务端反复拽回。
  */
-function isBlockedAt(x: number, z: number, radius: number, baseY = 0): boolean {
+/** Boss 移动碰撞集：与服务端 BOSS_SOLID_BOXES 使用同一过滤规则。 */
+const BOSS_WORLD_SOLIDS = WORLD_SOLIDS.filter(
+  (box) =>
+    box.height > MOVEMENT.BOSS_STEP_OVER_M &&
+    !(box.maxX - box.minX < 0.9 && box.maxZ - box.minZ < 0.9),
+);
+
+function isBlockedAt(
+  x: number,
+  z: number,
+  radius: number,
+  baseY = 0,
+  boxes: typeof WORLD_SOLIDS = WORLD_SOLIDS,
+): boolean {
   if (
     x - radius < -WORLD_HALF_WIDTH ||
     x + radius > WORLD_HALF_WIDTH ||
@@ -110,23 +152,50 @@ function isBlockedAt(x: number, z: number, radius: number, baseY = 0): boolean {
   ) {
     return true;
   }
-  return WORLD_SOLIDS.some(
-    (b) =>
-      b.height > baseY + MOVEMENT.STAND_TOLERANCE_M &&
-      x + radius > b.minX &&
-      x - radius < b.maxX &&
-      z + radius > b.minZ &&
-      z - radius < b.maxZ,
-  );
+  // 与服务端一致：圆 vs AABB，角点按圆弧处理，避免贴角时被方形盒卡住。
+  for (const box of boxes) {
+    if (box.height <= baseY + MOVEMENT.STAND_TOLERANCE_M) continue;
+    const nearestX = Math.max(box.minX, Math.min(x, box.maxX));
+    const nearestZ = Math.max(box.minZ, Math.min(z, box.maxZ));
+    const dx = x - nearestX;
+    const dz = z - nearestZ;
+    if (dx * dx + dz * dz < radius * radius) return true;
+  }
+  return false;
 }
 
 function clampAxis(value: number, radius: number, halfSize: number): number {
   return Math.max(-halfSize + radius, Math.min(halfSize - radius, value));
 }
 
+/** 第三人称相机点是否被建筑/地图边界吞掉（用于把镜头拉近，避免穿墙）。 */
+function isCameraBlocked(x: number, y: number, z: number): boolean {
+  if (
+    x < -WORLD_HALF_WIDTH + 0.3 ||
+    x > WORLD_HALF_WIDTH - 0.3 ||
+    z < -WORLD_HALF_DEPTH + 0.3 ||
+    z > WORLD_HALF_DEPTH - 0.3 ||
+    y < 0.6
+  ) {
+    return true;
+  }
+  for (const box of WORLD_SOLIDS) {
+    if (y > box.height) continue;
+    if (
+      x > box.minX - 0.3 &&
+      x < box.maxX + 0.3 &&
+      z > box.minZ - 0.3 &&
+      z < box.maxZ + 0.3
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 客户端预测与服务端速度、碰撞完全一致。正常移动时两者偏差恒定在
- * 「一个快照往返」的量级（15Hz ≈ 66ms，6m/s 下 ≈ 0.4m），这是预测的本意。
+ * 「一个快照往返」的量级（15Hz ≈ 66ms，5m/s 下 ≈ 0.33m），这是预测的本意。
  * 只有撞墙卡死 / 传送 / 击退 / 复活这种大偏差才一次性对齐，避免穿模。
  * 小偏差等停止输入被服务端 ack 后再校正，避免停步瞬间被拉回。
  */
@@ -140,47 +209,6 @@ interface LookRef {
   current: LookState;
 }
 
-export interface ShotTracerState {
-  id: number;
-  from: Vec3;
-  to: Vec3;
-  /** 客户端接收时间（performance.now），仅用于过期清理 */
-  receivedAt: number;
-  /** 开火武器 id，用于曳光颜色 */
-  weapon?: string;
-  /** 是否命中场景（未命中角色），用于生成弹孔 */
-  impact?: boolean;
-  /** 是否为本地玩家开火：本地弹道从枪口出发，避免看起来从脸部射出 */
-  local?: boolean;
-  /** 命中表面的法线（世界坐标，单位向量）。服务端只在 impact 时返回。 */
-  hitNormal?: Vec3;
-  /** 命中表面材质（用于弹孔贴花样式）。服务端只在 impact 时返回。 */
-  hitSurface?: "concrete" | "wood" | "metal" | "grass" | "fabric" | "plastic" | "stone";
-}
-
-export interface StompWarningState {
-  id: number;
-  startedAt: number;
-  durationMs: number;
-}
-
-export interface BreathWarningState {
-  id: number;
-  origin: Vec3;
-  direction: Vec3;
-  /** 客户端收到事件的 performance.now */
-  startedAt: number;
-  windupMs: number;
-  effectMs: number;
-  range: number;
-}
-
-export interface HitSparkState {
-  id: number;
-  position: Vec3;
-  receivedAt: number;
-}
-
 interface GameSceneProps {
   /** 整个游戏状态的单一 ref —— 引用永远不变，内部字段随时更新 */
   sceneStateRef: React.MutableRefObject<{
@@ -190,6 +218,8 @@ interface GameSceneProps {
     stomp: StompWarningState | null;
     breath: BreathWarningState | null;
     hits: HitSparkState[];
+    missiles: MissileSnapshot[];
+    blasts: MissileBlastState[];
     serverNow: number;
     localPlayerId: string;
     /** 本地角色最近一次开火时间戳（驱动武器后坐） */
@@ -211,25 +241,22 @@ interface GameSceneProps {
   onSceneError?: () => void;
 }
 
-/** 快照历史：存两帧远端快照做线性插值 */
-interface SnapshotFrame {
-  actors: Map<string, ActorSnapshot>;
-  receivedAt: number;
-  serverTimeMs: number;
-}
 
-/** 命中震屏共享 ref：命中时给一次衰减震动，不再冻结任何模拟/渲染 */
+/** 命中震屏共享 ref：本地命中时给一次衰减震动，不再冻结任何模拟/渲染 */
 interface HitstopRef {
   current: {
     intensity: number;
     time: number;
-    lastHitCount: number;
+    lastHitId: number;
   };
 }
 
 /** 本地角色运动学 */
 interface LocalMotionState {
   pos: THREE.Vector3;
+  /** 水平速度（m/s），与服务端共用 CS 风格加速/摩擦模型 */
+  velX: number;
+  velZ: number;
   velY: number;
   grounded: boolean;
   prevSpace: boolean;
@@ -244,32 +271,6 @@ interface LocalMotionState {
   stopAckSequence: number;
   /** 开始等待 ack 的时间，用于断线/重连时的超时兜底 */
   stopAckSince: number;
-  /** 起跳时的 Y 坐标，记录"我从哪块地面/顶面起跳" */
-  jumpBaseY: number;
-}
-
-const MAX_ACTOR_SLOTS = 10;
-/** 小怪渲染槽位数量，与地图 spawners 的总 count 对齐（2 组 × 3 只）。 */
-const MAX_MONSTER_SLOTS = 6;
-/**
- * 模型建模时正面朝 +Z，而玩法约定的前向是 -Z，
- * 因此在 yaw 基础上补半圈，否则角色会「倒着跑」、枪口对着镜头。
- */
-const MODEL_YAW_OFFSET = Math.PI;
-
-/** 按 kind 取第 index 个 Actor，避免玩家与小怪互相挤占槽位。 */
-function pickActor(
-  actors: ActorSnapshot[],
-  kind: "player" | "monster",
-  index: number,
-): ActorSnapshot | undefined {
-  let seen = 0;
-  for (const actor of actors) {
-    if ((actor.kind ?? "player") !== kind) continue;
-    if (seen === index) return actor;
-    seen += 1;
-  }
-  return undefined;
 }
 
 /* ========================================================================= */
@@ -348,7 +349,7 @@ export const GameScene = React.memo(function GameScene({
   const shakeRef = useRef<HitstopRef["current"]>({
     intensity: 0,
     time: 0,
-    lastHitCount: 0,
+    lastHitId: 0,
   });
 
   // ---------- 本地角色单一真值 ----------
@@ -356,6 +357,8 @@ export const GameScene = React.memo(function GameScene({
   // 首次拿到本地 actor 时惰性对齐服务端出生点（见 CameraRig）。
   const localStateRef = useRef<LocalMotionState>({
     pos: new THREE.Vector3(),
+    velX: 0,
+    velZ: 0,
     velY: 0,
     grounded: true,
     prevSpace: false,
@@ -366,8 +369,9 @@ export const GameScene = React.memo(function GameScene({
     snapTarget: new THREE.Vector3(),
     stopAckSequence: 0,
     stopAckSince: 0,
-    jumpBaseY: 0,
   });
+  /** 静态场景根节点：交给 StaticBatcher 做几何合批 */
+  const staticGroupRef = useRef<THREE.Group>(null);
 
   return (
     <div className="game-scene" aria-label="小镇三维游戏场景">
@@ -379,15 +383,15 @@ export const GameScene = React.memo(function GameScene({
         onCreated={({ camera, gl }) => {
           camera.lookAt(0, 0, 0);
           gl.toneMapping = THREE.ACESFilmicToneMapping;
-          gl.toneMappingExposure = 0.92;
+          gl.toneMappingExposure = 1.04;
           gl.outputColorSpace = THREE.SRGBColorSpace;
           gl.shadowMap.enabled = preset.shadows;
           gl.shadowMap.type = THREE.PCFShadowMap;
         }}
         shadows={preset.shadows}
       >
-        <color attach="background" args={["#c9e5ee"]} />
-        <fog attach="fog" args={["#c9e5ee", 100, 200]} />
+        <color attach="background" args={["#f4d7b3"]} />
+        <fog attach="fog" args={["#f4d7b3", 90, 230]} />
         <PostFX quality={tier} />
         <RenderBudget
           min={preset.dprMin}
@@ -399,7 +403,11 @@ export const GameScene = React.memo(function GameScene({
         />
         <RenderProbe />
         {statsEnabled && <StatsOverlay tier={tier} auto={auto} />}
-        <Atmosphere shadows={preset.shadows} />
+        <Atmosphere
+          shadows={preset.shadows}
+          shadowMapSize={preset.shadowMapSize}
+          quality={tier}
+        />
         {/* 全静态 JSX：props 引用稳定，React.memo 后永不 re-render */}
         <CameraRig sceneStateRef={sceneStateRef} look={look} keys={keys} inputTrack={inputTrack} shakeRef={shakeRef} localStateRef={localStateRef} />
         <FirstPersonWeapon sceneStateRef={sceneStateRef} look={look} keys={keys} />
@@ -407,66 +415,57 @@ export const GameScene = React.memo(function GameScene({
           {/* 视觉地面比可玩区域大三倍，避免俯瞰时看到地图硬边界；碰撞仍由 WORLD_SOLIDS 与边界钳制负责 */}
           <planeGeometry args={[TOWN_SQUARE.world.area.width * 6, TOWN_SQUARE.world.area.depth * 6]} />
         </mesh>
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.01, 0]} receiveShadow>
-          <circleGeometry args={[12, 64]} />
-          <meshStandardMaterial
-            map={PLAZA_TEX ?? undefined}
-            color={PLAZA_TEX ? "#ffffff" : "#cbb488"}
-            roughness={0.95}
-          />
-        </mesh>
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]} receiveShadow>
-          <ringGeometry args={[12, 14, 64]} />
-          <meshStandardMaterial
-            map={PLAZA_TEX ?? undefined}
-            color={PLAZA_TEX ? "#b8a37c" : "#a89270"}
-            roughness={1}
-          />
-        </mesh>
-        {BUILDINGS.map((building) => (
-          <Building key={building.id} data={building} />
-        ))}
-        {TOWN_SQUARE.world.props.map((prop, index) => (
-          <PropMesh
-            key={`${prop.kind}-${index}`}
-            kind={prop.kind}
-            position={prop.position}
-            scale={prop.scale ?? 1}
-            yaw={prop.yaw ?? 0}
-          />
-        ))}
-        <Decorations />
+        <group ref={staticGroupRef}>
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.01, 0]} receiveShadow>
+            <circleGeometry args={[12, 64]} />
+            <meshStandardMaterial
+              map={PLAZA_TEX ?? undefined}
+              color={PLAZA_TEX ? "#ffffff" : "#cbb488"}
+              roughness={0.95}
+            />
+          </mesh>
+          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.015, 0]} receiveShadow>
+            <ringGeometry args={[12, 14, 64]} />
+            <meshStandardMaterial
+              map={PLAZA_TEX ?? undefined}
+              color={PLAZA_TEX ? "#b8a37c" : "#a89270"}
+              roughness={1}
+            />
+          </mesh>
+          {BUILDINGS.map((building) => (
+            <Building key={building.id} data={building} />
+          ))}
+          {TOWN_SQUARE.world.props.map((prop, index) => (
+            <PropMesh
+              key={`${prop.kind}-${index}`}
+              kind={prop.kind}
+              position={prop.position}
+              scale={prop.scale ?? 1}
+              yaw={prop.yaw ?? 0}
+              variant={index}
+            />
+          ))}
+          <Vegetation />
+        </group>
+        <StaticBatcher target={staticGroupRef} />
         <SceneReady onReady={onSceneReady} />
-        {/* 10 个固定 Actor slot —— 每个 useFrame 从 sceneStateRef.current 读自己的数据 */}
-        {Array.from({ length: MAX_ACTOR_SLOTS }).map((_, slotIndex) => (
-          <ActorSlot
-            key={`slot-${slotIndex}`}
-            slotIndex={slotIndex}
-            sceneStateRef={sceneStateRef}
-            look={look}
-            keys={keys}
-            snapHistory={snapHistory}
-            shakeRef={shakeRef}
-            localStateRef={localStateRef}
-            localPlayerId={sceneStateRef.current.localPlayerId}
-          />
-        ))}
-        {/* 小怪固定槽位：只渲染服务端下发的 kind=monster，位置来自快照插值 */}
-        {Array.from({ length: MAX_MONSTER_SLOTS }).map((_, slotIndex) => (
-          <MonsterSlot
-            key={`monster-slot-${slotIndex}`}
-            slotIndex={slotIndex}
-            sceneStateRef={sceneStateRef}
-            snapHistory={snapHistory}
-          />
-        ))}
+        {/* 玩家身体/武器、小怪、光环：InstancedMesh 跨槽位实例化（draw call 恒定） */}
+        <CharacterInstancer sceneStateRef={sceneStateRef} snapHistory={snapHistory} />
+        {/* 守卫骨骼角色：GLB + 动画状态机，就绪后接管程序化身体 */}
+        <GuardAvatars sceneStateRef={sceneStateRef} snapHistory={snapHistory} />
+        {/* Boss 独立大体型渲染：背鳍阶段色、核心弱点与硬直闪烁 */}
+        <BossVisual
+          sceneStateRef={sceneStateRef}
+          snapHistory={snapHistory}
+          look={look}
+          localState={localStateRef}
+        />
         {/* Effect 组件：useFrame 里处理快照历史 + hitstop + ShotTracer/HitSpark/Stomp/Breath 动态对象 */}
         <Effect
           sceneStateRef={sceneStateRef}
           snapHistory={snapHistory}
           lastPushedServerTime={lastPushedServerTime}
           shakeRef={shakeRef}
-          look={look}
         />
       </Canvas>
       </SceneErrorBoundary>
@@ -1153,52 +1152,138 @@ function RenderProbe() {
 /* ========================================================================= */
 
 const SKY_VERTEX = /* glsl */ `
-  varying vec3 vDir;
+  varying vec3 vWorldPosition;
   void main() {
-    vDir = position;
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vec4 world = modelMatrix * vec4(position, 1.0);
+    vWorldPosition = world.xyz;
+    gl_Position = projectionMatrix * viewMatrix * world;
   }
 `;
 
+/**
+ * 企业级天空：单 pass 物理近似渐变 + 程序化体积感云层。
+ * 云不是贴图 billboard，而是与高空平面求交后做 FBM 域扭曲，
+ * 自带太阳银边与暖色阴影；画质档位控制噪声倍频，避免核显掉帧。
+ */
 const SKY_FRAGMENT = /* glsl */ `
-  varying vec3 vDir;
+  varying vec3 vWorldPosition;
   uniform vec3 uTop;
   uniform vec3 uHorizon;
   uniform vec3 uSunColor;
   uniform vec3 uSunDir;
+  uniform float uTime;
+  uniform float uCloudQuality;
+  uniform float uCloudCover;
+
+  float hash21(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+
+  float valueNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+  }
+
+  float fbm(vec2 p, int octaves) {
+    float value = 0.0;
+    float amplitude = 0.55;
+    for (int i = 0; i < 5; i++) {
+      if (i >= octaves) break;
+      value += amplitude * valueNoise(p);
+      p = p * 2.03 + vec2(13.7, 7.9);
+      amplitude *= 0.5;
+    }
+    return value;
+  }
+
   void main() {
-    vec3 dir = normalize(vDir);
-    float h = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 color = mix(uHorizon, uTop, pow(h, 0.75));
-    float sun = pow(max(dot(dir, normalize(uSunDir)), 0.0), 420.0);
-    color += uSunColor * sun * 0.9;
+    vec3 dir = normalize(vWorldPosition - cameraPosition);
+    vec3 sunDir = normalize(uSunDir);
+    float sunDot = max(dot(dir, sunDir), 0.0);
+    float up = clamp(dir.y, 0.0, 1.0);
+
+    // 地平线暖奶油 → 天顶柔和蓝，叠加太阳前向散射
+    vec3 sky = mix(uHorizon, uTop, pow(up, 0.55));
+    sky += uSunColor * pow(sunDot, 6.0) * 0.22;
+    sky += uSunColor * pow(sunDot, 420.0) * 1.6;
+
+    // 程序化云层：与 y=95 高空平面求交，域扭曲制造体积感
+    float alpha = 0.0;
+    vec3 cloudColor = vec3(0.0);
+    if (dir.y > 0.01) {
+      float t = (95.0 - cameraPosition.y) / max(dir.y, 0.02);
+      vec2 p = cameraPosition.xz + dir.xz * t;
+      vec2 wind = vec2(uTime * 0.0045, uTime * 0.0018);
+      // 0.02：约 50m 的云团尺度，15-30° 视野里能看到 2-4 个完整云团
+      vec2 q = p * 0.02 + wind;
+      int octaves = uCloudQuality < 0.5 ? 2 : (uCloudQuality < 1.5 ? 3 : 4);
+      vec2 warp = vec2(0.0);
+      if (uCloudQuality >= 0.5) {
+        warp = vec2(
+          fbm(q * 0.5 + vec2(3.1, 1.3), 2),
+          fbm(q * 0.5 + vec2(8.7, 4.9), 2)
+        ) - 0.5;
+      }
+      float density = fbm(q + warp * 1.6, octaves);
+      float mask = smoothstep(uCloudCover, uCloudCover + 0.18, density);
+      float horizonFade = smoothstep(0.02, 0.16, dir.y);
+      alpha = mask * horizonFade * 0.96;
+
+      float silver = pow(sunDot, 3.0);
+      // 更深的云影 + 暖白云顶，拉开与天空的明暗/色相对比
+      vec3 shadow = vec3(0.5, 0.55, 0.7);
+      vec3 lit = vec3(1.0, 0.97, 0.9);
+      cloudColor = mix(shadow, lit, clamp(silver + density * 0.55, 0.0, 1.0));
+      cloudColor += uSunColor * silver * 0.4;
+    }
+
+    vec3 color = mix(sky, cloudColor, alpha);
+    // 地平线暖雾带：压住天空与地面的接缝，整体更温馨
+    color = mix(uHorizon * 1.02, color, smoothstep(-0.02, 0.16, dir.y));
     gl_FragColor = vec4(color, 1.0);
   }
 `;
 
 const DAY_CYCLE_SECONDS = 480;
 const RAIN_COUNT = 420;
-const SUN_COLOR_HIGH = new THREE.Color("#fff4d6");
-const SUN_COLOR_LOW = new THREE.Color("#ffb877");
-const HORIZON_DAY = new THREE.Color("#cfe6ee");
-const HORIZON_WARM = new THREE.Color("#f1c7a0");
-const TOP_DAY = new THREE.Color("#6fa8cf");
-const TOP_WARM = new THREE.Color("#7f8fb8");
+const SUN_COLOR_HIGH = new THREE.Color("#fff6dc");
+const SUN_COLOR_LOW = new THREE.Color("#ffc07a");
+const HORIZON_DAY = new THREE.Color("#ffe6c4");
+const HORIZON_WARM = new THREE.Color("#ffcf9e");
+const TOP_DAY = new THREE.Color("#6fa7dd");
+const TOP_WARM = new THREE.Color("#8f9ecb");
 
 function smoothstep(edge0: number, edge1: number, value: number): number {
   const t = Math.max(0, Math.min(1, (value - edge0) / (edge1 - edge0)));
   return t * t * (3 - 2 * t);
 }
 
-function Atmosphere({ shadows }: { shadows: boolean }) {
+function Atmosphere({
+  shadows,
+  shadowMapSize,
+  quality,
+}: {
+  shadows: boolean;
+  shadowMapSize: number;
+  quality: QualityTier;
+}) {
   const dirRef = useRef<THREE.DirectionalLight>(null);
   const hemiRef = useRef<THREE.HemisphereLight>(null);
   const ambientRef = useRef<THREE.AmbientLight>(null);
   const skyRef = useRef<THREE.ShaderMaterial>(null);
-  const cloudRef = useRef<THREE.Group>(null);
   const rainRef = useRef<THREE.Points>(null);
   const camera = useThree((state) => state.camera);
   const scene = useThree((state) => state.scene);
+  /** 阴影焦点：跟随本地镜头，把有限的分辨率集中在玩家周围 */
+  const shadowTarget = useMemo(() => new THREE.Object3D(), []);
 
   const skyUniforms = useMemo(
     () => ({
@@ -1206,24 +1291,22 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
       uHorizon: { value: HORIZON_DAY.clone() },
       uSunColor: { value: SUN_COLOR_HIGH.clone() },
       uSunDir: { value: new THREE.Vector3(-0.45, 0.7, 0.35).normalize() },
+      uTime: { value: 0 },
+      uCloudQuality: { value: 1 },
+      uCloudCover: { value: 0.38 },
     }),
     [],
   );
 
-  const clouds = useMemo(() => {
-    const random = createRng(915);
-    return Array.from({ length: 9 }, () => {
-      const angle = random() * Math.PI * 2;
-      const radius = 70 + random() * 90;
-      return {
-        x: Math.cos(angle) * radius,
-        y: 55 + random() * 35,
-        z: Math.sin(angle) * radius,
-        scale: 26 + random() * 30,
-        rotation: random() * Math.PI * 2,
-      };
-    });
-  }, []);
+  // 画质档位控制云层噪声倍频：低=2、中=3、高=4
+  useEffect(() => {
+    const uniforms = skyRef.current?.uniforms;
+    if (!uniforms) return;
+    uniforms.uCloudQuality!.value =
+      quality === "high" ? 2 : quality === "medium" ? 1 : 0;
+    // 高画质云量略薄，保留更多暖色天空；低画质云层更整块，减少高频闪烁
+    uniforms.uCloudCover!.value = quality === "low" ? 0.42 : 0.38;
+  }, [quality]);
 
   const rain = useMemo(() => {
     const positions = new Float32Array(RAIN_COUNT * 3);
@@ -1244,30 +1327,37 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
   useFrame((_, deltaRaw) => {
     const dt = Math.min(deltaRaw, 0.05);
     const phase = ((performance.now() / 1000) % DAY_CYCLE_SECONDS) / DAY_CYCLE_SECONDS;
-    // 0 = 黄昏, 1 = 正午
-    const sun = 0.5 + 0.5 * Math.sin(phase * Math.PI * 2 - Math.PI / 2);
-    const rainIntensity = smoothstep(
-      0.8,
-      0.98,
-      0.5 + 0.5 * Math.sin(phase * Math.PI * 2 * 3 + 1.2),
-    );
+    // 温馨明亮的常昼：太阳强度在 0.64～1.0 之间缓慢呼吸，不再出现昏暗黄昏
+    const sun = 0.82 + 0.18 * Math.sin(phase * Math.PI * 2 - Math.PI / 2);
+    // 天气只保留偶发细雨，避免整体变暗（最高 22% 强度）
+    const rainIntensity =
+      smoothstep(
+        0.8,
+        0.98,
+        0.5 + 0.5 * Math.sin(phase * Math.PI * 2 * 3 + 1.2),
+      ) * 0.22;
 
+    const dirX = -26 + Math.sin(phase * Math.PI * 2) * 10;
+    const dirY = 44 + sun * 8;
+    const dirZ = 16 + Math.cos(phase * Math.PI * 2) * 10;
     if (dirRef.current) {
-      dirRef.current.intensity = (1.25 + sun * 0.55) * (1 - rainIntensity * 0.4);
+      dirRef.current.intensity = (2.1 + sun * 0.9) * (1 - rainIntensity * 0.3);
       dirRef.current.color.copy(SUN_COLOR_LOW).lerp(SUN_COLOR_HIGH, sun);
-      dirRef.current.position.set(
-        -26 + Math.sin(phase * Math.PI * 2) * 10,
-        38 + sun * 8,
-        16 + Math.cos(phase * Math.PI * 2) * 10,
-      );
+      // 阴影相机跟随镜头（2m 对齐避免边缘闪烁），同样 40m 视锥下分辨率提升约 2.25 倍
+      const focusX = Math.round(camera.position.x / 2) * 2;
+      const focusZ = Math.round(camera.position.z / 2) * 2;
+      shadowTarget.position.set(focusX, 0, focusZ);
+      shadowTarget.updateMatrixWorld();
+      dirRef.current.target = shadowTarget;
+      dirRef.current.position.set(focusX + dirX, dirY, focusZ + dirZ);
     }
     if (hemiRef.current) {
-      hemiRef.current.intensity = 0.32 + sun * 0.18;
+      hemiRef.current.intensity = 0.62 + sun * 0.28;
       tint.copy(HORIZON_WARM).lerp(HORIZON_DAY, sun);
       hemiRef.current.color.copy(tint);
     }
     if (ambientRef.current) {
-      ambientRef.current.intensity = 0.2 + sun * 0.1;
+      ambientRef.current.intensity = 0.3 + sun * 0.14;
     }
 
     horizon.copy(HORIZON_WARM).lerp(HORIZON_DAY, sun);
@@ -1278,18 +1368,16 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
       (uniforms.uSunColor!.value as THREE.Color)
         .copy(SUN_COLOR_LOW)
         .lerp(SUN_COLOR_HIGH, sun);
+      // 天空太阳方向与主光方向一致，云层银边与投影阴影同源
       (uniforms.uSunDir!.value as THREE.Vector3)
-        .set(-0.5 + Math.sin(phase * Math.PI * 2) * 0.3, 0.35 + sun * 0.5, 0.4)
+        .set(dirX, dirY, dirZ)
         .normalize();
+      uniforms.uTime!.value = performance.now() / 1000;
     }
 
     if (scene.fog instanceof THREE.Fog) {
       scene.fog.color.copy(horizon);
-      scene.fog.far = 200 - rainIntensity * 70;
-    }
-
-    if (cloudRef.current) {
-      cloudRef.current.rotation.y += dt * (0.006 + rainIntensity * 0.02);
+      scene.fog.far = 220 - rainIntensity * 50;
     }
 
     if (rainRef.current) {
@@ -1311,22 +1399,27 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
 
   return (
     <>
-      <hemisphereLight ref={hemiRef} args={["#ffe7c4", "#546e53", 0.5]} />
-      <ambientLight ref={ambientRef} intensity={0.3} />
+      <hemisphereLight ref={hemiRef} args={["#ffe9c8", "#7a6a4f", 0.9]} />
+      <ambientLight ref={ambientRef} intensity={0.42} />
+      {/* 反向暖色补光：柔化背光面，避免阴影死黑显得廉价 */}
+      <directionalLight position={[28, 20, -24]} intensity={0.42} color="#ffd9b0" />
+      <primitive object={shadowTarget} />
       <directionalLight
         ref={dirRef}
         castShadow={shadows}
-        position={[-24, 42, 18]}
-        intensity={1.6}
-        color="#fff0cf"
-        shadow-mapSize={[2048, 2048]}
-        shadow-camera-left={-60}
-        shadow-camera-right={60}
-        shadow-camera-top={60}
-        shadow-camera-bottom={-60}
+        target={shadowTarget}
+        position={[-24, 44, 18]}
+        intensity={2.6}
+        color="#fff3d6"
+        shadow-mapSize={[shadowMapSize, shadowMapSize]}
+        shadow-camera-left={-40}
+        shadow-camera-right={40}
+        shadow-camera-top={40}
+        shadow-camera-bottom={-40}
         shadow-camera-near={1}
-        shadow-camera-far={160}
-        shadow-bias={-0.0005}
+        shadow-camera-far={150}
+        shadow-bias={-0.0002}
+        shadow-normalBias={0.03}
       />
       {/* 天空穹顶：渐变 + 太阳光斑，不参与雾 */}
       <mesh renderOrder={-2} frustumCulled={false}>
@@ -1341,30 +1434,7 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
           fog={false}
         />
       </mesh>
-      {/* 程序化云层：同一张 Canvas 云贴图，缓慢绕场景漂移 */}
-      {CLOUD_TEX && (
-        <group ref={cloudRef}>
-          {clouds.map((cloud, index) => (
-            <mesh
-              key={`cloud-${index}`}
-              position={[cloud.x, cloud.y, cloud.z]}
-              rotation={[0, cloud.rotation, 0]}
-              scale={[cloud.scale, cloud.scale * 0.55, 1]}
-            >
-              <planeGeometry args={[1, 1]} />
-              <meshBasicMaterial
-                map={CLOUD_TEX}
-                transparent
-                opacity={0.55}
-                depthWrite={false}
-                toneMapped={false}
-                side={THREE.DoubleSide}
-                fog={false}
-              />
-            </mesh>
-          ))}
-        </group>
-      )}
+      {/* 云层已并入天空 shader：单 draw call、无贴图、支持太阳银边 */}
       {/* 雨：围绕相机循环下落，雨量由天气相位驱动 */}
       <points ref={rainRef} visible={false} frustumCulled={false}>
         <bufferGeometry>
@@ -1384,170 +1454,6 @@ function Atmosphere({ shadows }: { shadows: boolean }) {
 }
 
 /* ========================================================================= */
-/* Decorations — 固定种子的草丛 / 石块 / 野花，仅客户端视觉，不参与碰撞        */
-/* ========================================================================= */
-
-function isDecorBlocked(x: number, z: number, avoidPlaza: boolean): boolean {
-  if (avoidPlaza && Math.hypot(x, z) < 13.5) return true;
-  for (const building of BUILDINGS) {
-    const bounds = getBuildingBounds(building);
-    if (
-      x > bounds.minX - 1.4 &&
-      x < bounds.maxX + 1.4 &&
-      z > bounds.minZ - 1.4 &&
-      z < bounds.maxZ + 1.4
-    ) {
-      return true;
-    }
-  }
-  for (const prop of TOWN_SQUARE.world.props) {
-    if (Math.hypot(x - prop.position.x, z - prop.position.z) < 2.2) return true;
-  }
-  return false;
-}
-
-function Decorations() {
-  const grass = useMemo(
-    () =>
-      scatterPoints(101, 240, WORLD_HALF_WIDTH, WORLD_HALF_DEPTH, (x, z) =>
-        isDecorBlocked(x, z, true),
-      ),
-    [],
-  );
-  const stones = useMemo(
-    () =>
-      scatterPoints(211, 56, WORLD_HALF_WIDTH, WORLD_HALF_DEPTH, (x, z) =>
-        isDecorBlocked(x, z, false),
-      ),
-    [],
-  );
-  const flowers = useMemo(
-    () =>
-      scatterPoints(307, 72, WORLD_HALF_WIDTH, WORLD_HALF_DEPTH, (x, z) =>
-        isDecorBlocked(x, z, true),
-      ),
-    [],
-  );
-
-  const grassRef = useRef<THREE.InstancedMesh>(null);
-  const stoneRef = useRef<THREE.InstancedMesh>(null);
-  const stemRef = useRef<THREE.InstancedMesh>(null);
-  const flowerRef = useRef<THREE.InstancedMesh>(null);
-
-  const resources = useMemo(() => {
-    const grassGeometry = new THREE.ConeGeometry(0.055, 0.22, 4);
-    const stoneGeometry = new THREE.DodecahedronGeometry(0.18, 0);
-    const stemGeometry = new THREE.CylinderGeometry(0.015, 0.02, 0.22, 4);
-    const flowerGeometry = new THREE.IcosahedronGeometry(0.07, 0);
-    const grassMaterial = new THREE.MeshStandardMaterial({ color: "#7ba55f", roughness: 1 });
-    const stoneMaterial = new THREE.MeshStandardMaterial({ color: "#9a927f", roughness: 1 });
-    const stemMaterial = new THREE.MeshStandardMaterial({ color: "#4f7a43", roughness: 1 });
-    const flowerMaterial = new THREE.MeshStandardMaterial({ color: "#ffffff", roughness: 0.8 });
-    return {
-      grassGeometry,
-      stoneGeometry,
-      stemGeometry,
-      flowerGeometry,
-      grassMaterial,
-      stoneMaterial,
-      stemMaterial,
-      flowerMaterial,
-    };
-  }, []);
-
-  useEffect(() => {
-    const dummy = new THREE.Object3D();
-    const grassMesh = grassRef.current;
-    if (grassMesh) {
-      grass.forEach((point, index) => {
-        dummy.position.set(point.x, 0.11 * point.scale, point.z);
-        dummy.rotation.set(0, point.rotation, 0);
-        dummy.scale.set(point.scale, point.scale, point.scale);
-        dummy.updateMatrix();
-        grassMesh.setMatrixAt(index, dummy.matrix);
-      });
-      grassMesh.instanceMatrix.needsUpdate = true;
-    }
-    const stoneMesh = stoneRef.current;
-    if (stoneMesh) {
-      stones.forEach((point, index) => {
-        dummy.position.set(point.x, 0.12 * point.scale, point.z);
-        dummy.rotation.set(point.rotation * 0.4, point.rotation, 0);
-        dummy.scale.set(point.scale, point.scale * 0.75, point.scale);
-        dummy.updateMatrix();
-        stoneMesh.setMatrixAt(index, dummy.matrix);
-      });
-      stoneMesh.instanceMatrix.needsUpdate = true;
-    }
-    const stemMesh = stemRef.current;
-    const flowerMesh = flowerRef.current;
-    const palette = ["#e7779b", "#ffd36b", "#c68cff", "#ff8a5c"].map(
-      (color) => new THREE.Color(color),
-    );
-    flowers.forEach((point, index) => {
-      if (stemMesh) {
-        dummy.position.set(point.x, 0.11 * point.scale, point.z);
-        dummy.rotation.set(0, point.rotation, 0);
-        dummy.scale.setScalar(point.scale);
-        dummy.updateMatrix();
-        stemMesh.setMatrixAt(index, dummy.matrix);
-      }
-      if (flowerMesh) {
-        dummy.position.set(point.x, 0.24 * point.scale, point.z);
-        dummy.rotation.set(0, point.rotation, 0);
-        dummy.scale.setScalar(point.scale);
-        dummy.updateMatrix();
-        flowerMesh.setMatrixAt(index, dummy.matrix);
-        flowerMesh.setColorAt(
-          index,
-          palette[Math.min(palette.length - 1, Math.floor(point.tint * palette.length))]!,
-        );
-      }
-    });
-    if (stemMesh) stemMesh.instanceMatrix.needsUpdate = true;
-    if (flowerMesh) {
-      flowerMesh.instanceMatrix.needsUpdate = true;
-      if (flowerMesh.instanceColor) flowerMesh.instanceColor.needsUpdate = true;
-    }
-  }, [grass, stones, flowers]);
-
-  useEffect(() => {
-    return () => {
-      for (const resource of Object.values(resources)) resource.dispose();
-    };
-  }, [resources]);
-
-  return (
-    <>
-      {grass.length > 0 && (
-        <instancedMesh
-          ref={grassRef}
-          args={[resources.grassGeometry, resources.grassMaterial, grass.length]}
-        />
-      )}
-      {stones.length > 0 && (
-        <instancedMesh
-          ref={stoneRef}
-          args={[resources.stoneGeometry, resources.stoneMaterial, stones.length]}
-        />
-      )}
-      {flowers.length > 0 && (
-        <>
-          <instancedMesh
-            ref={stemRef}
-            args={[resources.stemGeometry, resources.stemMaterial, flowers.length]}
-          />
-          <instancedMesh
-            ref={flowerRef}
-            args={[resources.flowerGeometry, resources.flowerMaterial, flowers.length]}
-          />
-        </>
-      )}
-    </>
-  );
-}
-
-/* ========================================================================= */
 /* SceneReady — 首帧渲染完成信号，驱动加载动画进入下一阶段                     */
 /* ========================================================================= */
 
@@ -1558,6 +1464,167 @@ function SceneReady({ onReady }: { onReady?: () => void }) {
     fired.current = true;
     onReady?.();
   });
+  return null;
+}
+
+/* ========================================================================= */
+/* StaticBatcher — 静态场景合批                                              */
+/* 建筑/道具/广场是上千个独立 Mesh（还各自有材质实例），每个 Mesh 在主 pass  */
+/* 和阴影 pass 各画一次。这里把「材质参数 + 阴影标记 + 顶点属性结构」相同的   */
+/* 静态 Mesh 烘焙成少量合并网格，draw call 可降一个数量级。                   */
+/* ========================================================================= */
+
+const SOLID_MODEL_FILES = TOWN_SQUARE.world.buildings
+  .map((building) => building.model)
+  .filter((file): file is string => typeof file === "string" && file.length > 0);
+
+/** 角色 GLB：与静态资产一起预加载，减少首帧空角色/换模型。 */
+const CHARACTER_MODEL_FILES = ["/models/guard-cartoon.glb", "/models/boss-robot.glb"] as const;
+
+function nextFrame(): Promise<void> {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function materialSignature(material: THREE.Material): string {
+  const m = material as THREE.MeshStandardMaterial;
+  return [
+    material.type,
+    m.color?.getHexString() ?? "-",
+    m.map?.uuid ?? "-",
+    m.alphaMap?.uuid ?? "-",
+    m.normalMap?.uuid ?? "-",
+    m.emissive?.getHexString() ?? "-",
+    m.emissiveIntensity ?? "-",
+    m.roughness ?? "-",
+    m.metalness ?? "-",
+    m.opacity,
+    material.transparent ? 1 : 0,
+    material.alphaTest,
+    material.side,
+    material.depthWrite ? 1 : 0,
+    material.depthTest ? 1 : 0,
+    material.blending,
+    material.toneMapped ? 1 : 0,
+    m.flatShading ? 1 : 0,
+    m.vertexColors ? 1 : 0,
+  ].join("|");
+}
+
+interface MergeBucket {
+  material: THREE.Material;
+  castShadow: boolean;
+  receiveShadow: boolean;
+  meshes: THREE.Mesh[];
+}
+
+/** 合并 group 下所有静态 Mesh；返回新建的合并网格与被隐藏的原始网格。 */
+function mergeStaticMeshes(group: THREE.Group): { merged: THREE.Mesh[]; hidden: THREE.Mesh[] } {
+  group.updateMatrixWorld(true);
+  const buckets = new Map<string, MergeBucket>();
+
+  const walk = (object: THREE.Object3D) => {
+    const mesh = object as THREE.Mesh & { isInstancedMesh?: boolean };
+    if (mesh.isMesh && !mesh.isInstancedMesh && mesh.visible && !mesh.userData.noMerge) {
+      const material = mesh.material;
+      const geometry = mesh.geometry;
+      if (
+        geometry &&
+        !Array.isArray(material) &&
+        material.type !== "ShaderMaterial" &&
+        material.type !== "RawShaderMaterial" &&
+        !geometry.morphAttributes.position &&
+        !geometry.attributes.skinIndex
+      ) {
+        const attrs = Object.keys(geometry.attributes)
+          .sort()
+          .map((name) => `${name}${geometry.attributes[name]!.itemSize}`)
+          .join(",");
+        const key = `${materialSignature(material)}|${mesh.castShadow ? 1 : 0}${mesh.receiveShadow ? 1 : 0}|${attrs}`;
+        const bucket = buckets.get(key);
+        if (bucket) {
+          bucket.meshes.push(mesh);
+        } else {
+          buckets.set(key, {
+            material,
+            castShadow: mesh.castShadow,
+            receiveShadow: mesh.receiveShadow,
+            meshes: [mesh],
+          });
+        }
+      }
+    }
+    for (const child of object.children) walk(child);
+  };
+  walk(group);
+
+  const merged: THREE.Mesh[] = [];
+  const hidden: THREE.Mesh[] = [];
+  for (const bucket of buckets.values()) {
+    if (bucket.meshes.length < 2) continue; // 单个网格没有合批收益
+    const geometries: THREE.BufferGeometry[] = [];
+    for (const mesh of bucket.meshes) {
+      // 统一转非索引，保证 mergeGeometries 的属性布局一致
+      const source = mesh.geometry.index ? mesh.geometry.toNonIndexed() : mesh.geometry.clone();
+      source.applyMatrix4(mesh.matrixWorld);
+      geometries.push(source);
+    }
+    const geometry = mergeGeometries(geometries, false);
+    for (const source of geometries) source.dispose();
+    if (!geometry) continue;
+
+    const mesh = new THREE.Mesh(geometry, bucket.material);
+    mesh.castShadow = bucket.castShadow;
+    mesh.receiveShadow = bucket.receiveShadow;
+    mesh.matrixAutoUpdate = false;
+    merged.push(mesh);
+    for (const original of bucket.meshes) {
+      original.visible = false;
+      hidden.push(original);
+    }
+  }
+  return { merged, hidden };
+}
+
+function StaticBatcher({ target }: { target: React.MutableRefObject<THREE.Group | null> }) {
+  const gl = useThree((state) => state.gl);
+
+  useEffect(() => {
+    let cancelled = false;
+    let mergedMeshes: THREE.Mesh[] = [];
+    let hiddenMeshes: THREE.Mesh[] = [];
+
+    const run = async () => {
+      // 等所有 GLB 落进场景再合并：否则会先合并程序化占位，模型后到就叠两份
+      await preloadAllModels([...SOLID_MODEL_FILES, ...CHARACTER_MODEL_FILES]);
+      if (cancelled) return;
+      await nextFrame();
+      await nextFrame();
+      if (cancelled) return;
+      const group = target.current;
+      if (!group) return;
+      const result = mergeStaticMeshes(group);
+      mergedMeshes = result.merged;
+      hiddenMeshes = result.hidden;
+      if (mergedMeshes.length > 0) {
+        group.add(...mergedMeshes);
+        gl.shadowMap.needsUpdate = true;
+      }
+    };
+    void run();
+
+    return () => {
+      cancelled = true;
+      const group = target.current;
+      for (const mesh of mergedMeshes) {
+        group?.remove(mesh);
+        mesh.geometry.dispose();
+      }
+      for (const mesh of hiddenMeshes) mesh.visible = true;
+      mergedMeshes = [];
+      hiddenMeshes = [];
+    };
+  }, [gl, target]);
+
   return null;
 }
 
@@ -1588,18 +1655,15 @@ function CameraRig({
   const bobWeightRef = useRef(0);
   /** 冲刺视觉权重：bob 幅度/频率与 FOV 一起平滑过渡，避免按住 Shift 瞬间跳变 */
   const sprintBlendRef = useRef(0);
-  /** 武器后坐弹簧：射击冲量 → 刚度回弹，比单纯指数衰减更像真枪 */
-  const recoilRef = useRef({
-    pitch: { value: 0, velocity: 0 },
-    yaw: { value: 0, velocity: 0 },
-    roll: { value: 0, velocity: 0 },
-  });
-  /** 已消费的 localShotAt，边沿触发后坐 */
-  const lastShotRef = useRef(0);
   /** 平滑 FOV 当前值 */
   const fovRef = useRef(getSettings().fov);
-  /** 上一帧 shake intensity —— 边沿触发 view kick */
-  const lastShakeRef = useRef(0);
+  /** Boss 第三人称相机当前位置 / 是否已初始化 */
+  const bossCamPosRef = useRef(new THREE.Vector3());
+  const bossCamInitRef = useRef(false);
+  const bossOrbitYawRef = useRef<number | null>(null);
+  const cameraTargetRef = useRef(new THREE.Vector3());
+  const lastStompIdRef = useRef(0);
+  const lastBreathIdRef = useRef(0);
 
   // priority -1：确保相机先于武器 viewmodel 更新，避免手持枪比镜头晚一帧产生抖动
   useFrame(({ camera }, deltaRaw) => {
@@ -1618,14 +1682,46 @@ function CameraRig({
 
     // isBoss 判断
     const isBoss = sid.room?.bossId === sid.localPlayerId;
+    // 本地 Boss 施法时给一次短促震屏，强化技能重量感（守卫仍由命中事件驱动）
+    if (sid.stomp && sid.stomp.id !== lastStompIdRef.current) {
+      lastStompIdRef.current = sid.stomp.id;
+      if (isBoss) {
+        shakeRef.current.intensity = 0.3;
+        shakeRef.current.time = performance.now();
+      }
+    }
+    if (sid.breath && sid.breath.id !== lastBreathIdRef.current) {
+      lastBreathIdRef.current = sid.breath.id;
+      if (isBoss) {
+        shakeRef.current.intensity = Math.max(shakeRef.current.intensity, 0.2);
+        shakeRef.current.time = performance.now();
+      }
+    }
     const speed = isBoss ? MOVEMENT.BOSS_SPEED_MPS : MOVEMENT.GUARD_SPEED_MPS;
     const radius = isBoss ? MOVEMENT.BOSS_RADIUS_M : MOVEMENT.GUARD_RADIUS_M;
+    const solidBoxes = isBoss ? BOSS_WORLD_SOLIDS : WORLD_SOLIDS;
+
+    // 与服务端 identically：异常重叠时先推出，防止卡在模型里无法移动。
+    if (isBlockedAt(st.pos.x, st.pos.z, radius, st.pos.y, solidBoxes)) {
+      const fixed = depenetrateCircle(
+        st.pos.x,
+        st.pos.z,
+        radius,
+        solidBoxes,
+        st.pos.y,
+      );
+      st.pos.x = clampAxis(fixed.x, radius, WORLD_HALF_WIDTH);
+      st.pos.z = clampAxis(fixed.z, radius, WORLD_HALF_DEPTH);
+      st.velX = 0;
+      st.velZ = 0;
+    }
 
     // =====================================================================
     // 客户端预测 —— 与服务端 applyInput + tick 逐字一致：
-    //   move = forward*f + right*s，且长度 > 1 时归一化（服务端 applyInput 同款）
+    //   move = forward*f + right*s（方向归一化在 accelerateHorizontal 内完成）
     //   forward = { x: -sin(yaw), z: -cos(yaw) } / right = { x: cos(yaw), z: -sin(yaw) }
     //   Sprint 仅对守卫生效（服务端 tick 的 sprinting 判定带 !isBoss）
+    //   水平速度走 CS 风格「地面摩擦 + 加速度 / 空中保留动量」模型，
     //   先算 X 再算 Z，每步都过 isBlockedAt —— 与服务端 resolve 顺序完全一致
     // =====================================================================
     const yaw = look.current.yaw;
@@ -1635,78 +1731,126 @@ function CameraRig({
       !isBoss && (keys.has("ShiftLeft") || keys.has("ShiftRight"));
     const sprint = sprinting ? MOVEMENT.SPRINT_MULTIPLIER : 1;
 
-    let mx = -Math.sin(yaw) * f + Math.cos(yaw) * s;
-    let mz = -Math.cos(yaw) * f - Math.sin(yaw) * s;
-    const moveLen = Math.hypot(mx, mz);
+    const wishX = -Math.sin(yaw) * f + Math.cos(yaw) * s;
+    const wishZ = -Math.cos(yaw) * f - Math.sin(yaw) * s;
+    const moveLen = Math.hypot(wishX, wishZ);
     const inputActive = moveLen > 0.01;
 
     let wasMoving = st.moving;
     st.moving = inputActive;
 
-    if (localActor.hp > 0 && inputActive) {
-      if (moveLen > 1) {
-        mx /= moveLen;
-        mz /= moveLen;
-      }
-
-      const step = speed * sprint * dt;
-      const nextX = clampAxis(st.pos.x + mx * step, radius, WORLD_HALF_WIDTH);
-      const nextZ = clampAxis(st.pos.z + mz * step, radius, WORLD_HALF_DEPTH);
-      st.pos.x = isBlockedAt(nextX, st.pos.z, radius, st.pos.y) ? st.pos.x : nextX;
-      st.pos.z = isBlockedAt(st.pos.x, nextZ, radius, st.pos.y) ? st.pos.z : nextZ;
+    if (localActor.hp > 0) {
+      const vel = accelerateHorizontal(
+        { x: st.velX, z: st.velZ },
+        { x: wishX, z: wishZ },
+        speed * sprint,
+        st.grounded,
+        dt,
+      );
+      const desiredX = st.pos.x + vel.x * dt;
+      const desiredZ = st.pos.z + vel.z * dt;
+      const nextX = clampAxis(desiredX, radius, WORLD_HALF_WIDTH);
+      const nextZ = clampAxis(desiredZ, radius, WORLD_HALF_DEPTH);
+      // 与服务端共用 resolvePlanarMove：轴向滑动 + 绕角辅助，避免贴箱子角卡死。
+      const move = resolvePlanarMove(
+        st.pos.x,
+        st.pos.z,
+        nextX - st.pos.x,
+        nextZ - st.pos.z,
+        (candidateX, candidateZ) =>
+          isBlockedAt(candidateX, candidateZ, radius, st.pos.y, solidBoxes),
+      );
+      if (move.hitX || nextX !== desiredX) vel.x = 0;
+      if (move.hitZ || nextZ !== desiredZ) vel.z = 0;
+      st.pos.x = move.x;
+      st.pos.z = move.z;
+      st.velX = vel.x;
+      st.velZ = vel.z;
+    } else {
+      st.velX = 0;
+      st.velZ = 0;
     }
 
     // ---------- 跳跃 + walkable 顶面站立 ----------
-    // 跳跃速度/重力/最大高度（与设计文档 §8.2 一致）
+    // 与服务端 stepVertical 逐字一致：跳跃边沿、重力、落地、走出边缘下落。
+    // 注意：落地参考只能来自本地的支撑面检测（0 平面 + walkable 顶面），
+    // 不能用快照里的 y——快照滞后一个往返，下落时服务端还停在半空，
+    // 拿它当"地面"会让角色在下降瞬间吸附到半空，表现为"瞬间卡着落地"。
     const JUMP_VY = MOVEMENT.JUMP_SPEED_MPS;
     const JUMP_GRAVITY = MOVEMENT.GRAVITY_MPS2;
-    const WALKABLE_STAND_TOLERANCE = 0.35; // 距离 walkable 顶面此范围内允许"落上去"
+    const STAND_TOL = MOVEMENT.STAND_TOLERANCE_M;
 
     const spaceNow = keys.has("Space");
-    const groundY = localActor.position.y; // 服务端权威的当前地面 Y（=0，或上一次的 walkable 顶面 Y）
     if (spaceNow && !st.prevSpace && st.grounded && localActor.hp > 0) {
       st.velY = JUMP_VY;
       st.grounded = false;
-      st.jumpBaseY = st.pos.y; // 起跳时的 Y，供下落时检测参考
+      gameAudio.jump();
     }
     st.prevSpace = spaceNow;
 
+    // 站在地面：脚下失去支撑（走出屋顶/箱顶边缘）时开始下落，与服务端同款判定
+    if (st.grounded) {
+      const supported =
+        st.pos.y <= 1e-4 ||
+        findStandableTopY(
+          st.pos.x, st.pos.z,
+          st.pos.y - STAND_TOL,
+          st.pos.y + STAND_TOL,
+        ) !== null;
+      if (!supported) {
+        st.grounded = false;
+        st.velY = 0;
+      }
+    }
+
     if (!st.grounded) {
       st.velY -= JUMP_GRAVITY * dt;
-      st.pos.y += st.velY * dt;
-
-      // --- 落地检测 ---
-      let landed = false;
-
-      // 1) 服务端权威地面（始终可落）
-      if (st.pos.y <= groundY) {
-        st.pos.y = groundY;
-        landed = true;
-      }
-
-      // 2) walkable 顶面（从上方下落时"踩上去"）
-      if (!landed && st.velY <= 0) {
-        const walkableTop = findStandableTopY(
+      const prevY = st.pos.y;
+      const nextY = prevY + st.velY * dt;
+      if (st.velY > 0) {
+        st.pos.y = nextY;
+      } else {
+        // 下落：检测本帧是否穿过某块顶面（带宽防穿透）。
+        // 上限带 STAND_TOL：水平碰撞允许脚底在顶面 12cm 内进入 footprint，
+        // 落地判定必须同样宽容，否则会掉进道具内部被卡住。
+        const landedTop = findStandableTopY(
           st.pos.x, st.pos.z,
-          st.pos.y - WALKABLE_STAND_TOLERANCE * 2,
-          st.pos.y + WALKABLE_STAND_TOLERANCE,
+          nextY - 0.05,
+          prevY + STAND_TOL + 1e-3,
         );
-        if (walkableTop !== null && st.pos.y <= walkableTop + WALKABLE_STAND_TOLERANCE) {
-          st.pos.y = walkableTop;
+        let landed = false;
+        if (nextY <= 0) {
+          st.pos.y = 0;
           landed = true;
+        } else if (landedTop !== null && nextY <= landedTop) {
+          st.pos.y = landedTop;
+          landed = true;
+        } else {
+          st.pos.y = nextY;
+        }
+        if (landed) {
+          if (st.velY < LAND_SOUND_MIN_VY) gameAudio.land();
+          st.velY = 0;
+          st.grounded = true;
         }
       }
-
-      if (landed) {
-        st.velY = 0;
-        st.grounded = true;
-        st.jumpBaseY = st.pos.y; // 记录新的起跳基准面
-      }
     } else {
-      // 地面状态：让 pos.y 缓慢对齐到权威地面或当前 walkable 顶面
-      // 但不做强制对齐（保留上一次 jumpBaseY），只服务端校正时会纠正
-      if (Math.abs(st.pos.y - groundY) > 0.01 && groundY === 0) {
-        st.pos.y = groundY;
+      // 地面状态：仅当客户端自己没踩到支撑面、而服务端 y 恰好落在某个支撑面
+      // （0 平面/顶面）上时才兜底对齐；快照滞后的半空 y 和双方各自踩到不同
+      // 顶面的分歧都不参与，避免把跳跃轨迹拉断或凭空抬落。
+      const clientOnSurface =
+        st.pos.y <= 1e-4 ||
+        findStandableTopY(st.pos.x, st.pos.z, st.pos.y - 1e-3, st.pos.y + 1e-3) !== null;
+      const serverY = localActor.position.y;
+      const serverOnSurface =
+        serverY <= 1e-4 ||
+        findStandableTopY(
+          localActor.position.x, localActor.position.z,
+          serverY - 1e-3,
+          serverY + 1e-3,
+        ) !== null;
+      if (!clientOnSurface && serverOnSurface && Math.abs(st.pos.y - serverY) > 0.01) {
+        st.pos.y = serverY;
       }
     }
 
@@ -1714,7 +1858,7 @@ function CameraRig({
     // 服务端校正 —— 业界标准的 "stop-state correction"：
     //
     // - **移动中（inputActive=true）**：完全不校正。客户端预测自由前进，
-    //   服务端始终落后一个快照往返（~0.4m @6m/s），这是预测的本意。
+    //   服务端始终落后一个快照往返（~0.33m @5m/s），这是预测的本意。
     //   每帧拉一次是"一抽一抽"的根因。
     //
     // - **停止边沿**：不能立刻拿当前快照校正。松开按键时服务端还在处理
@@ -1731,9 +1875,14 @@ function CameraRig({
     const sdist = Math.hypot(sdx, sdz);
 
     if (sdist >= SEPARATION_SNAP_M) {
-      // 大偏差 → 直接对齐（撞墙/传送/击退/复活）
+      // 大偏差 → 直接对齐（撞墙/传送/击退/复活），Y 也以服务端为准
       st.pos.x = localActor.position.x;
       st.pos.z = localActor.position.z;
+      st.pos.y = localActor.position.y;
+      st.velX = 0;
+      st.velZ = 0;
+      st.velY = 0;
+      st.grounded = true;
       st.snapStartAt = 0;
       st.stopAckSequence = 0;
     } else if (inputActive) {
@@ -1777,13 +1926,15 @@ function CameraRig({
     const sprintVisual = isSprinting && !ads ? 1 : 0;
     sprintBlendRef.current += (sprintVisual - sprintBlendRef.current) * (1 - Math.exp(-6 * dt));
     const sprintBob = sprintBlendRef.current;
-    const bobActive = inputActive && st.grounded && !ads;
+    // 用实际水平速度驱动 bob/脚步：松开方向键后会随摩擦滑行一小段，不会“人停了腿还在走”
+    const planarSpeed = Math.hypot(st.velX, st.velZ);
+    const bobActive = planarSpeed > 0.6 && st.grounded && !ads;
     if (bobActive) {
       const bobSpeed = BOB_SPEED_WALK + (BOB_SPEED_SPRINT - BOB_SPEED_WALK) * sprintBob;
       const prevPhase = bobPhaseRef.current;
       bobPhaseRef.current += bobSpeed * dt * Math.PI * 2;
-      // 每跨过 π 的整数倍（一步落地）触发一次脚步
-      if (Math.floor(prevPhase / Math.PI) !== Math.floor(bobPhaseRef.current / Math.PI)) {
+      // 每跨过 2π（一个完整步幅 = 一次落脚）触发一次脚步，频率即 bob Hz
+      if (Math.floor(prevPhase / (Math.PI * 2)) !== Math.floor(bobPhaseRef.current / (Math.PI * 2))) {
         gameAudio.footstep(isSprinting);
       }
     }
@@ -1791,64 +1942,36 @@ function CameraRig({
     const bobHeight = BOB_HEIGHT_WALK + (BOB_HEIGHT_SPRINT - BOB_HEIGHT_WALK) * sprintBob;
     const bobLateral = BOB_LATERAL_WALK + (BOB_LATERAL_SPRINT - BOB_LATERAL_WALK) * sprintBob;
     const bobY = Math.sin(bobPhaseRef.current) * bobHeight * bobWeightRef.current;
-    const bobX = Math.cos(bobPhaseRef.current * 2) * bobLateral * bobWeightRef.current;
+    const bobX = Math.cos(bobPhaseRef.current) * bobLateral * bobWeightRef.current;
 
-    // =====================================================================
-    // 7) 武器后坐弹簧 —— 开火边沿注入冲量，刚度/阻尼回弹
-    //    水平/垂直/翻滚三轴独立弹簧，准心会「弹一下」再自然归位
-    // =====================================================================
-    const spring = recoilRef.current;
-    const shotAt = sid.localShotAt;
-    if (shotAt !== lastShotRef.current) {
-      lastShotRef.current = shotAt;
-      const cfg = weaponVisual(sid.localShotWeapon);
-      spring.pitch.velocity += cfg.recoilPitch * 62;
-      spring.yaw.velocity += (Math.random() * 2 - 1) * cfg.recoilYaw * 62;
-      spring.roll.velocity += (Math.random() * 2 - 1) * cfg.recoilYaw * 24;
-    }
-    // 受击震屏也带一点视角上抬，强化被击中的体感
-    const curShake = shakeRef.current.intensity;
-    if (curShake > 0 && lastShakeRef.current === 0) {
-      spring.pitch.velocity += curShake * 1.6;
-    }
-    lastShakeRef.current = curShake;
-
-    const steps = Math.max(1, Math.min(4, Math.ceil(dt / (1 / 120))));
-    const h = dt / steps;
-    for (let step = 0; step < steps; step += 1) {
-      spring.pitch.velocity +=
-        (-RECOIL_STIFFNESS * spring.pitch.value - RECOIL_DAMPING * spring.pitch.velocity) * h;
-      spring.pitch.value += spring.pitch.velocity * h;
-      spring.yaw.velocity +=
-        (-RECOIL_STIFFNESS * spring.yaw.value - RECOIL_DAMPING * spring.yaw.velocity) * h;
-      spring.yaw.value += spring.yaw.velocity * h;
-      spring.roll.velocity +=
-        (-RECOIL_STIFFNESS * spring.roll.value - RECOIL_DAMPING * spring.roll.velocity) * h;
-      spring.roll.value += spring.roll.velocity * h;
-    }
+    // 后坐只作用于武器视图模型（FirstPersonWeapon），不改变相机朝向。
+    // 这样「准心 = 相机前向 = 服务端弹道方向」始终一致，不会出现看着准心却打偏。
 
     // =====================================================================
     // 8) FOV 动态插值 —— ADS 缩小 / Sprint 扩 / 基准值来自玩家设置
     // =====================================================================
     const settings = getSettings();
-    const baseFov = ads
-      ? settings.fov * ADS_FOV_SCALE
-      : isSprinting
-        ? settings.fov + SPRINT_FOV_ADD
-        : settings.fov;
-    const fovLerp = ads ? ADS_FOV_LERP : isSprinting ? SPRINT_FOV_LERP : 8;
+    // Boss 移动时轻微扩 FOV + 拉远镜头，强化巨兽的位移体量感
+    const bossSpeedFov = isBoss ? Math.min(3, planarSpeed * 0.55) : 0;
+    const baseFov = isBoss
+      ? settings.fov + BOSS_CAM_FOV_BONUS + bossSpeedFov
+      : ads
+        ? settings.fov * ADS_FOV_SCALE
+        : isSprinting
+          ? settings.fov + SPRINT_FOV_ADD
+          : settings.fov;
+    const fovLerp = isBoss ? 6 : ads ? ADS_FOV_LERP : isSprinting ? SPRINT_FOV_LERP : 8;
     fovRef.current += (baseFov - fovRef.current) * (1 - Math.exp(-fovLerp * dt));
     const persp = camera as THREE.PerspectiveCamera;
     persp.fov = fovRef.current;
     persp.updateProjectionMatrix();
 
     // =====================================================================
-    // 9) 第一人称相机 —— 眼位 + Walk Bob + 后坐/震屏
-    //    与服务端弹道同源：EYE_HEIGHT 对齐 GUARD_EYE_HEIGHT_M，
-    //    准心指向即摄像机前向，不存在第三人称的视差。
+    // 9) 第一人称相机 —— 眼位 + Walk Bob + 震屏
+    //    准心 = 相机前向 = 服务端弹道方向，三者严格同源。
     // =====================================================================
-    const aimYaw = look.current.yaw + spring.yaw.value;
-    const aimPitch = look.current.pitch + spring.pitch.value;
+    const aimYaw = look.current.yaw;
+    const aimPitch = look.current.pitch;
 
     // ---------- 震屏 ----------
     const shakeAge = (performance.now() - shakeRef.current.time) / 1000;
@@ -1863,12 +1986,101 @@ function CameraRig({
       shakeOffset.set(0, 0, 0);
     }
 
-    camera.position.set(st.pos.x, st.pos.y + EYE_HEIGHT + bobY, st.pos.z);
-    // YXZ：先偏航再俯仰，roll 只做后坐的轻微侧倾
-    camera.rotation.set(aimPitch, aimYaw, spring.roll.value * 0.8, "YXZ");
-    // Bob / 震屏在相机局部坐标里叠加，抬头/低头时不会跑偏
-    camera.translateX(bobX + shakeOffset.x);
-    camera.translateY(shakeOffset.y);
+    if (isBoss) {
+      // ===================================================================
+      // 10) Boss 第三人称相机 —— 越肩远距，让巨兽体型与技能范围可见
+      //     镜头位置从胸口枢轴向后拉；被建筑挡住时按采样点自动拉近。
+      // ===================================================================
+      const bossPitch = THREE.MathUtils.clamp(aimPitch, -0.95, 0.8);
+      const pivotX = st.pos.x;
+      const pivotY = st.pos.y + BOSS_CAM_PIVOT_HEIGHT;
+      const pivotZ = st.pos.z;
+      // 轨道偏航平滑：镜头围绕 Boss 的角度略慢于鼠标，转身时不会「甩镜头」
+      if (bossOrbitYawRef.current === null) {
+        bossOrbitYawRef.current = aimYaw;
+      } else {
+        let orbitDiff = aimYaw - bossOrbitYawRef.current;
+        while (orbitDiff > Math.PI) orbitDiff -= Math.PI * 2;
+        while (orbitDiff < -Math.PI) orbitDiff += Math.PI * 2;
+        bossOrbitYawRef.current += orbitDiff * (1 - Math.exp(-18 * dt));
+      }
+      const orbitYaw = bossOrbitYawRef.current;
+      const backX = Math.sin(orbitYaw);
+      const backZ = Math.cos(orbitYaw);
+      const rightX = Math.cos(orbitYaw);
+      const rightZ = -Math.sin(orbitYaw);
+      // 低头抬高镜头、抬头保持基础高度：巨兽始终留在画面下半部
+      const orbitHeight = BOSS_CAM_BASE_HEIGHT + Math.max(0, -bossPitch) * 5.5;
+      // 移动时轻微拉远：给高速位移留出画面余量
+      const orbitDistance = BOSS_CAM_DISTANCE + Math.min(1.2, planarSpeed * 0.22);
+      // 巨兽步态：低频、大幅的上下起伏，强化「重」的体量感
+      const strideBob = Math.sin(bobPhaseRef.current * 0.62) * 0.075 * bobWeightRef.current;
+      const desiredX = pivotX + backX * orbitDistance + rightX * BOSS_CAM_SHOULDER;
+      const desiredY = Math.max(1.1, pivotY + orbitHeight);
+      const desiredZ = pivotZ + backZ * orbitDistance + rightZ * BOSS_CAM_SHOULDER;
+      const minT = BOSS_CAM_MIN_DISTANCE / orbitDistance;
+      let t = 1;
+      for (; t > minT; t -= 0.03) {
+        if (
+          !isCameraBlocked(
+            pivotX + (desiredX - pivotX) * t,
+            pivotY + (desiredY - pivotY) * t,
+            pivotZ + (desiredZ - pivotZ) * t,
+          )
+        ) {
+          break;
+        }
+      }
+      const targetX = pivotX + (desiredX - pivotX) * t;
+      const targetY = pivotY + (desiredY - pivotY) * t;
+      const targetZ = pivotZ + (desiredZ - pivotZ) * t;
+      if (!bossCamInitRef.current) {
+        bossCamPosRef.current.set(targetX, targetY, targetZ);
+        bossCamInitRef.current = true;
+      } else {
+        // 被遮挡时立刻收镜，解除遮挡后缓慢拉回，避免镜头来回「呼吸」
+        const camLerp = t < 0.995 ? BOSS_CAM_COLLIDE_LERP : BOSS_CAM_LERP;
+        bossCamPosRef.current.lerp(
+          cameraTargetRef.current.set(targetX, targetY, targetZ),
+          1 - Math.exp(-camLerp * dt),
+        );
+        if (
+          isCameraBlocked(
+            bossCamPosRef.current.x,
+            bossCamPosRef.current.y,
+            bossCamPosRef.current.z,
+          )
+        ) {
+          bossCamPosRef.current.set(targetX, targetY, targetZ);
+        }
+      }
+      camera.position.copy(bossCamPosRef.current);
+      // 视线沿 Boss 的瞄准方向，准心与技能方向同源
+      const dirX = -Math.sin(aimYaw) * Math.cos(aimPitch);
+      const dirY = Math.sin(aimPitch);
+      const dirZ = -Math.cos(aimYaw) * Math.cos(aimPitch);
+      cameraTargetRef.current.set(
+        camera.position.x + dirX * 30,
+        camera.position.y + dirY * 30,
+        camera.position.z + dirZ * 30,
+      );
+      camera.lookAt(cameraTargetRef.current);
+      // 轻微侧倾 + 步态起伏：只做体量反馈，不干扰瞄准
+      camera.rotateZ(Math.sin(bobPhaseRef.current * 0.62) * 0.006 * bobWeightRef.current);
+      camera.translateX(shakeOffset.x + bobX * 0.35);
+      camera.translateY(shakeOffset.y + strideBob);
+      // 防止相机贴地：最低高度由 isCameraBlocked 的 y<0.6 保护，这里再兜底
+      if (camera.position.y < 0.9) camera.position.y = 0.9;
+    } else {
+      bossCamInitRef.current = false;
+      bossOrbitYawRef.current = null;
+      camera.position.set(st.pos.x, st.pos.y + EYE_HEIGHT + bobY, st.pos.z);
+      // YXZ：先偏航再俯仰，roll 只做后坐的轻微侧倾
+      camera.rotation.set(aimPitch, aimYaw, 0, "YXZ");
+      // Bob / 震屏在相机局部坐标里叠加，抬头/低头时不会跑偏
+      camera.translateX(bobX + shakeOffset.x);
+      camera.translateY(shakeOffset.y);
+    }
   }, -1);
 
   return null;
@@ -1915,7 +2127,9 @@ function FirstPersonWeapon({
     const dt = Math.min(deltaRaw, 0.05);
     const sid = sceneStateRef.current;
     const actor = sid.actors.find((a) => a.playerId === sid.localPlayerId);
-    if (!actor || actor.hp <= 0) {
+    // Boss 没有枪械视图模型；第一人称只保留准心与技能 HUD。
+    const localIsBoss = sid.room?.bossId === sid.localPlayerId;
+    if (!actor || actor.hp <= 0 || localIsBoss) {
       group.visible = false;
       return;
     }
@@ -2031,232 +2245,6 @@ function FirstPersonWeapon({
 }
 
 /* ========================================================================= */
-/* ShotTracer — 发光弹道 + 弹头                                                  */
-/* ========================================================================= */
-
-function ShotTracer({ from, to, hitstopRef }: { from: Vec3; to: Vec3; hitstopRef: HitstopRef }) {
-  const refs = useRef<{
-    main: THREE.Line | null;
-    glow: THREE.Line | null;
-    head: THREE.Mesh | null;
-    tail: THREE.Mesh | null;
-  }>({ main: null, glow: null, head: null, tail: null });
-  const startTime = useRef(performance.now());
-
-  const points = useMemo(
-    () => [
-      new THREE.Vector3(from.x, from.y, from.z),
-      new THREE.Vector3(to.x, to.y, to.z),
-    ],
-    [from, to],
-  );
-
-  useFrame(() => {
-    const t = (performance.now() - startTime.current) / 180;
-    const fade = Math.max(0, 1 - t);
-    if (refs.current.main) {
-      const m = refs.current.main.material as THREE.LineBasicMaterial;
-      m.opacity = fade * 0.9;
-    }
-    if (refs.current.glow) {
-      const m = refs.current.glow.material as THREE.LineBasicMaterial;
-      m.opacity = fade * 0.35;
-    }
-    if (refs.current.head) {
-      const m = refs.current.head.material as THREE.MeshBasicMaterial;
-      m.opacity = fade;
-    }
-    if (refs.current.tail) {
-      const m = refs.current.tail.material as THREE.MeshBasicMaterial;
-      m.opacity = fade * 0.6;
-    }
-  });
-
-  // 把 refs 写进去
-  useEffect(() => {
-    // 给下面 primitive 挂 refs
-  });
-
-  return (
-    <>
-      <primitive
-        ref={(obj: THREE.Object3D | null) => {
-          if (obj instanceof THREE.Line) refs.current.main = obj;
-        }}
-        object={(() => {
-          const geo = new THREE.BufferGeometry().setFromPoints(points);
-          return new THREE.Line(
-            geo,
-            new THREE.LineBasicMaterial({ color: "#fff4b8", transparent: true, opacity: 0.9 }),
-          );
-        })()}
-      />
-      <primitive
-        ref={(obj: THREE.Object3D | null) => {
-          if (obj instanceof THREE.Line) refs.current.glow = obj;
-        }}
-        object={(() => {
-          const geo = new THREE.BufferGeometry().setFromPoints(points);
-          return new THREE.Line(
-            geo,
-            new THREE.LineBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.35 }),
-          );
-        })()}
-      />
-      <primitive
-        ref={(obj: THREE.Object3D | null) => {
-          if (obj instanceof THREE.Mesh) refs.current.head = obj;
-        }}
-        object={
-          new THREE.Mesh(
-            new THREE.SphereGeometry(0.12, 8, 6),
-            new THREE.MeshBasicMaterial({ color: "#ffe98a", transparent: true, opacity: 1 }),
-          )
-        }
-        position={[to.x, to.y, to.z]}
-      />
-      <primitive
-        ref={(obj: THREE.Object3D | null) => {
-          if (obj instanceof THREE.Mesh) refs.current.tail = obj;
-        }}
-        object={
-          new THREE.Mesh(
-            new THREE.SphereGeometry(0.1, 8, 6),
-            new THREE.MeshBasicMaterial({ color: "#ff8c4a", transparent: true, opacity: 0.6 }),
-          )
-        }
-        position={[from.x, from.y, from.z]}
-      />
-    </>
-  );
-}
-
-/* ========================================================================= */
-/* HitSpark — 命中时的粒子爆散                                                    */
-/* ========================================================================= */
-
-function HitSpark({
-  position,
-  receivedAt,
-  hitstopRef,
-}: {
-  position: Vec3;
-  receivedAt: number;
-  hitstopRef: HitstopRef;
-}) {
-  const particlesRef = useRef<THREE.Points | null>(null);
-  const startTime = receivedAt;
-  const particleCount = 16;
-
-  const { geometry, material } = useMemo(() => {
-    const positions = new Float32Array(particleCount * 3);
-    const velocities = new Float32Array(particleCount * 3);
-    const colors = new Float32Array(particleCount * 3);
-    const palette = [
-      new THREE.Color("#ffe98a"),
-      new THREE.Color("#ff8c4a"),
-      new THREE.Color("#ffffff"),
-    ];
-    for (let i = 0; i < particleCount; i += 1) {
-      positions[i * 3] = 0;
-      positions[i * 3 + 1] = 0;
-      positions[i * 3 + 2] = 0;
-      const theta = Math.random() * Math.PI * 2;
-      const phi = Math.acos(2 * Math.random() - 1);
-      const speed = 2 + Math.random() * 3;
-      velocities[i * 3] = Math.sin(phi) * Math.cos(theta) * speed;
-      velocities[i * 3 + 1] = Math.cos(phi) * speed * 0.5 + 1.5;
-      velocities[i * 3 + 2] = Math.sin(phi) * Math.sin(theta) * speed;
-      const c = palette[Math.floor(Math.random() * palette.length)]!;
-      colors[i * 3] = c.r;
-      colors[i * 3 + 1] = c.g;
-      colors[i * 3 + 2] = c.b;
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-    geo.userData.velocities = velocities;
-    const mat = new THREE.PointsMaterial({
-      size: 0.28,
-      vertexColors: true,
-      transparent: true,
-      opacity: 1,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-    });
-    return { geometry: geo, material: mat };
-  }, []);
-
-  useFrame((_, delta) => {
-    if (!particlesRef.current) return;
-    const elapsed = (performance.now() - startTime) / 1000;
-    if (elapsed > 0.4) {
-      particlesRef.current.visible = false;
-      return;
-    }
-    const vel = geometry.userData.velocities as Float32Array;
-    const posAttr = geometry.getAttribute("position") as THREE.BufferAttribute;
-    const pos = posAttr.array as Float32Array;
-    // noUncheckedIndexedAccess 开了，Float32Array 下标也得加非空断言
-    for (let i = 0; i < particleCount; i += 1) {
-      vel[i * 3 + 1]! -= 9.8 * delta;
-      pos[i * 3]! += vel[i * 3]! * delta;
-      pos[i * 3 + 1]! += vel[i * 3 + 1]! * delta;
-      pos[i * 3 + 2]! += vel[i * 3 + 2]! * delta;
-    }
-    posAttr.needsUpdate = true;
-    material.opacity = Math.max(0, 1 - elapsed / 0.4);
-  });
-
-  useEffect(() => {
-    return () => {
-      geometry.dispose();
-      material.dispose();
-    };
-  }, [geometry, material]);
-
-  return (
-    <primitive
-      ref={particlesRef}
-      object={new THREE.Points(geometry, material)}
-      position={[position.x, position.y, position.z]}
-    />
-  );
-}
-
-/* ========================================================================= */
-/* StompWarning — 践踏预警圈（保留）                                             */
-/* ========================================================================= */
-
-function StompWarning({
-  position,
-  startedAt,
-  durationMs,
-  hitstopRef,
-}: {
-  position: Vec3;
-  startedAt: number;
-  durationMs: number;
-  hitstopRef: HitstopRef;
-}) {
-  const mesh = useRef<THREE.Mesh>(null);
-
-  useFrame(() => {
-    if (!mesh.current) return;
-    const progress = durationMs <= 0 ? 1 : (performance.now() - startedAt) / durationMs;
-    const scale = 1.2 + Math.min(1, Math.max(0, progress)) * 6.8;
-    mesh.current.scale.setScalar(scale);
-  });
-
-  return (
-    <mesh ref={mesh} position={[position.x, 0.08, position.z]} rotation={[-Math.PI / 2, 0, 0]}>
-      <ringGeometry args={[0.92, 1, 64]} />
-      <meshBasicMaterial color="#ff7b5f" transparent opacity={0.8} side={THREE.DoubleSide} />
-    </mesh>
-  );
-}
-
-/* ========================================================================= */
 /* PropMesh — 场景道具（保留）                                                  */
 /* ========================================================================= */
 
@@ -2265,14 +2253,17 @@ function PropMesh({
   position,
   scale = 1,
   yaw = 0,
+  variant = 0,
 }: {
   kind: string;
   position: Vec3;
   scale?: number;
   yaw?: number;
+  /** 道具序号：给同类模型不同朝向/尺寸，避免一排复制品 */
+  variant?: number;
 }) {
   // 清单里登记了真实模型就用 GLB，否则（没登记/没加载完/加载失败）回退程序化几何
-  const model = usePropModel(kind);
+  const model = usePropModel(kind, variant);
   return (
     <group
       position={[position.x, position.y, position.z]}
@@ -2974,1050 +2965,6 @@ function ProceduralProp({ kind }: { kind: string }) {
 }
 
 /* ========================================================================= */
-/* BreathEffect — Boss 喷射（保留）                                             */
-/* ========================================================================= */
-
-function BreathEffect({
-  state,
-  hitstopRef,
-}: {
-  state: BreathWarningState;
-  hitstopRef: HitstopRef;
-}) {
-  const ground = useRef<THREE.Mesh>(null);
-  const beam = useRef<THREE.Mesh>(null);
-  const yaw = Math.atan2(state.direction.x, state.direction.z);
-  const width = 3.2;
-
-  useFrame(() => {
-    const elapsed = performance.now() - state.startedAt;
-    const windup = Math.max(1, state.windupMs);
-    const progress = Math.min(1, Math.max(0, elapsed / windup));
-    if (ground.current) {
-      const material = ground.current.material as THREE.MeshBasicMaterial;
-      material.opacity = 0.16 + progress * 0.42 + Math.sin(elapsed / 70) * 0.04;
-    }
-    if (beam.current) {
-      const firing = elapsed >= state.windupMs && elapsed <= state.windupMs + state.effectMs;
-      beam.current.visible = firing;
-      if (firing) {
-        const t = (elapsed - state.windupMs) / Math.max(1, state.effectMs);
-        const material = beam.current.material as THREE.MeshBasicMaterial;
-        material.opacity = 0.85 * (1 - t * 0.6);
-        beam.current.scale.set(1 + t * 0.4, 1 + t * 0.4, 1);
-      }
-    }
-  });
-
-  return (
-    <group position={[state.origin.x, 0, state.origin.z]} rotation={[0, yaw, 0]}>
-      <mesh
-        ref={ground}
-        position={[0, 0.07, state.range / 2]}
-        rotation={[-Math.PI / 2, 0, 0]}
-      >
-        <planeGeometry args={[width, state.range]} />
-        <meshBasicMaterial
-          color="#ff5a3c"
-          transparent
-          opacity={0.28}
-          depthWrite={false}
-          side={THREE.DoubleSide}
-        />
-      </mesh>
-      <mesh ref={beam} position={[0, 2.4, state.range / 2]} visible={false}>
-        <boxGeometry args={[1.4, 1.4, state.range]} />
-        <meshBasicMaterial color="#ffd36b" transparent opacity={0.85} depthWrite={false} />
-      </mesh>
-    </group>
-  );
-}
-
-/* ========================================================================= */
-/* ActorSlot — 固定 10 个 slot，永不 unmount/mount                          */
-/* useFrame 读 sceneStateRef.current，本地走 localStateRef，远端走插值     */
-/* ========================================================================= */
-
-function ActorSlot(props: {
-  slotIndex: number;
-  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
-  look: LookRef;
-  keys: Set<string>;
-  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
-  shakeRef: React.MutableRefObject<HitstopRef["current"]>;
-  localStateRef: React.MutableRefObject<LocalMotionState>;
-  localPlayerId: string;
-}) {
-  const { slotIndex, sceneStateRef, look, snapHistory, localStateRef } = props;
-  const group = useRef<THREE.Group>(null);
-  const burnRingRef = useRef<THREE.Mesh>(null);
-  const localRingRef = useRef<THREE.Mesh>(null);
-  const weaponRef = useRef<THREE.Group>(null);
-  const muzzleRef = useRef<THREE.Mesh>(null);
-  const muzzleLightRef = useRef<THREE.PointLight>(null);
-  /** 武器动画状态：后坐偏移、开火闪光剩余时间、换弹进度 */
-  const weaponKickRef = useRef(0);
-  const muzzleUntilRef = useRef(0);
-  const reloadStartRef = useRef(0);
-  const lastShotSeenRef = useRef(0);
-  const lastReloadSeenRef = useRef(0);
-  const lastWeaponRef = useRef("");
-  const switchStartRef = useRef(0);
-
-  useFrame((_, deltaRaw) => {
-    if (!group.current) return;
-    const dt = Math.min(deltaRaw, 0.05);
-    const sid = sceneStateRef.current;
-    const actor = pickActor(sid.actors, "player", slotIndex);
-
-    if (!actor) {
-      group.current.visible = false;
-      return;
-    }
-
-    const isLocal = actor.playerId === sid.localPlayerId;
-    group.current.visible = true;
-
-    if (isLocal) {
-      // 第一人称：本地身体交给相机（见 FirstPersonWeapon），世界里的模型隐藏，
-      // 否则头盔/躯干会挡住视线。远端玩家仍渲染完整身体。
-      group.current.visible = false;
-      return;
-    } else {
-      // 远端角色：快照插值
-      const snap = snapHistory.current;
-      if (snap.length >= 2) {
-        const a = snap[snap.length - 2]!;
-        const b = snap[snap.length - 1]!;
-        const actorA = a.actors.get(actor.playerId);
-        const actorB = b.actors.get(actor.playerId);
-        if (actorA && actorB) {
-          const now = performance.now();
-          const elapsed = now - a.receivedAt;
-          const interval = Math.max(1, b.receivedAt - a.receivedAt);
-          let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
-          t = Math.max(0, Math.min(1, t));
-          group.current.position.set(
-            actorA.position.x + (actorB.position.x - actorA.position.x) * t,
-            actorA.position.y + (actorB.position.y - actorA.position.y) * t,
-            actorA.position.z + (actorB.position.z - actorA.position.z) * t,
-          );
-          let yawDiff = actorB.yaw - actorA.yaw;
-          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
-          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-          group.current.rotation.y = actorA.yaw + yawDiff * t + MODEL_YAW_OFFSET;
-        } else {
-          group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
-          group.current.rotation.y = actor.yaw + MODEL_YAW_OFFSET;
-        }
-      } else {
-        group.current.position.set(actor.position.x, actor.position.y, actor.position.z);
-        group.current.rotation.y = actor.yaw + MODEL_YAW_OFFSET;
-      }
-    }
-
-    // 动态更新灼烧光环 / 本地标识环
-    if (burnRingRef.current) burnRingRef.current.visible = actor.burnUntilMs > 0;
-    if (localRingRef.current) localRingRef.current.visible = isLocal;
-
-    // ---------- 武器动画（只有本地角色走这套即时反馈）----------
-    if (weaponRef.current) {
-      const sid2 = sceneStateRef.current;
-
-      if (isLocal) {
-        // 开火边沿：后坐 + 枪口闪光 + 点光源
-        if (sid2.localShotAt !== lastShotSeenRef.current) {
-          lastShotSeenRef.current = sid2.localShotAt;
-          weaponKickRef.current = 1;
-          muzzleUntilRef.current = performance.now() + 55;
-          if (muzzleLightRef.current) muzzleLightRef.current.intensity = 3.2;
-        }
-        // 换弹边沿：按武器换弹时长驱动下沉旋转
-        if (sid2.reloadAt !== lastReloadSeenRef.current) {
-          lastReloadSeenRef.current = sid2.reloadAt;
-          reloadStartRef.current = performance.now();
-        }
-        // 切枪边沿：短促收枪动作
-        if (actor.weapon !== lastWeaponRef.current) {
-          if (lastWeaponRef.current) switchStartRef.current = performance.now();
-          lastWeaponRef.current = actor.weapon;
-        }
-      }
-
-      const reloadDuration = Math.max(200, sid2.localReloadDurationMs || 650);
-      const reloadElapsed = performance.now() - reloadStartRef.current;
-      const reloadActive = reloadStartRef.current > 0 && reloadElapsed < reloadDuration;
-      let reloadSink = 0;
-      let reloadRoll = 0;
-      if (reloadActive) {
-        const t = reloadElapsed / reloadDuration;
-        // 先下后上，用正弦包络
-        const envelope = Math.sin(Math.min(1, t) * Math.PI);
-        reloadSink = envelope * 0.28;
-        reloadRoll = envelope * 0.7;
-      }
-      // 切枪：260ms 的收枪/出枪包络
-      const switchElapsed = performance.now() - switchStartRef.current;
-      const switchSink =
-        switchStartRef.current > 0 && switchElapsed < 260
-          ? Math.sin((switchElapsed / 260) * Math.PI) * 0.22
-          : 0;
-
-      // 后坐衰减（dt-aware，避免帧率影响手感）
-      weaponKickRef.current *= Math.exp(-18 * dt);
-      const kick = weaponKickRef.current;
-
-      // ADS 时抬枪，让第三人称模型也更像在瞄准
-      const adsRaise = look.current.ads ? 0.06 : 0;
-      weaponRef.current.position.set(
-        -0.38,                              // 挂在角色右手侧
-        1.02 - reloadSink - switchSink + adsRaise, // 胸口高度，换弹/切枪时下沉
-        0.42 - kick * 0.12,                 // 略微前伸，后坐时后移
-      );
-      weaponRef.current.rotation.set(
-        -kick * 0.3,                        // 后坐时枪口上扬
-        -reloadRoll,                        // 换弹时枪身侧翻
-        0,
-      );
-
-      // 枪口闪光 + 枪口点光源衰减
-      if (muzzleRef.current) {
-        const firing = performance.now() < muzzleUntilRef.current;
-        muzzleRef.current.visible = firing;
-        if (firing) {
-          const mat = muzzleRef.current.material as THREE.MeshBasicMaterial;
-          mat.opacity = 0.55 + Math.random() * 0.45;
-        }
-      }
-      if (muzzleLightRef.current && muzzleLightRef.current.intensity > 0.01) {
-        muzzleLightRef.current.intensity *= Math.exp(-22 * dt);
-      }
-    }
-  });
-
-  return (
-    <group ref={group} visible={false}>
-      {/* 灼烧光环 — 运行时根据 actor.burnUntilMs 切换 visible */}
-      <mesh ref={burnRingRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]} visible={false}>
-        <ringGeometry args={[0.8, 1.05, 32]} />
-        <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
-      </mesh>
-      {/* 本地标识环 — 运行时根据 isLocal 切换 */}
-      <mesh ref={localRingRef} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]} visible={false}>
-        <ringGeometry args={[0.75, 0.95, 32]} />
-        <meshBasicMaterial color="#fff4a8" transparent opacity={0.9} />
-      </mesh>
-      {/* ══ 角色：低多边形战术士兵 ══
-          躯干用 capsule 打底，外挂胸甲/肩垫/腰带/护目镜/腿靴，
-          在不增加贴图与骨骼成本的前提下，把「胶囊 + 球」升级成有装备轮廓的兵。 */}
-      {/* 双腿 */}
-      <mesh castShadow position={[-0.19, 0.42, 0]}>
-        <capsuleGeometry args={[0.16, 0.5, 3, 8]} />
-        <meshStandardMaterial color="#2c3a35" roughness={0.85} />
-      </mesh>
-      <mesh castShadow position={[0.19, 0.42, 0]}>
-        <capsuleGeometry args={[0.16, 0.5, 3, 8]} />
-        <meshStandardMaterial color="#2c3a35" roughness={0.85} />
-      </mesh>
-      {/* 靴子 */}
-      <mesh castShadow position={[-0.19, 0.1, 0.06]}>
-        <boxGeometry args={[0.24, 0.16, 0.36]} />
-        <meshStandardMaterial color="#1d2622" roughness={0.9} />
-      </mesh>
-      <mesh castShadow position={[0.19, 0.1, 0.06]}>
-        <boxGeometry args={[0.24, 0.16, 0.36]} />
-        <meshStandardMaterial color="#1d2622" roughness={0.9} />
-      </mesh>
-      {/* 躯干（颜色由 useFrame 按 isBoss/isLocal 覆写） */}
-      <mesh castShadow position={[0, 1.05, 0]}>
-        <capsuleGeometry args={[0.46, 1.05, 4, 10]} />
-        <meshStandardMaterial color="#4f82c3" roughness={0.65} />
-      </mesh>
-      {/* 胸甲 */}
-      <mesh castShadow position={[0, 1.3, 0.1]}>
-        <boxGeometry args={[0.66, 0.62, 0.44]} />
-        <meshStandardMaterial color="#37474a" roughness={0.55} metalness={0.25} />
-      </mesh>
-      {/* 腰带 + 弹药包 */}
-      <mesh castShadow position={[0, 0.86, 0]}>
-        <cylinderGeometry args={[0.47, 0.47, 0.13, 10]} />
-        <meshStandardMaterial color="#22292b" roughness={0.9} />
-      </mesh>
-      <mesh castShadow position={[-0.3, 0.84, 0.36]}>
-        <boxGeometry args={[0.16, 0.18, 0.12]} />
-        <meshStandardMaterial color="#4a3a28" roughness={0.85} />
-      </mesh>
-      {/* 肩垫 */}
-      <mesh castShadow position={[-0.52, 1.55, 0]}>
-        <sphereGeometry args={[0.2, 8, 6]} />
-        <meshStandardMaterial color="#37474a" roughness={0.6} metalness={0.2} />
-      </mesh>
-      <mesh castShadow position={[0.52, 1.55, 0]}>
-        <sphereGeometry args={[0.2, 8, 6]} />
-        <meshStandardMaterial color="#37474a" roughness={0.6} metalness={0.2} />
-      </mesh>
-      {/* 头 */}
-      <mesh castShadow position={[0, 2.02, 0]}>
-        <sphereGeometry args={[0.4, 12, 10]} />
-        <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
-      </mesh>
-      {/* 头盔（略大的上半球，留出脸部） */}
-      <mesh castShadow position={[0, 2.12, -0.02]}>
-        <sphereGeometry args={[0.43, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.62]} />
-        <meshStandardMaterial color="#2f3d34" roughness={0.75} />
-      </mesh>
-      {/* 护目镜（自发光，远处也能读出朝向） */}
-      <mesh position={[0, 2.04, 0.33]}>
-        <boxGeometry args={[0.5, 0.12, 0.1]} />
-        <meshStandardMaterial
-          color="#7fe0c0"
-          emissive="#7fe0c0"
-          emissiveIntensity={1.4}
-          roughness={0.25}
-          metalness={0.4}
-        />
-      </mesh>
-
-      {/* 武器 + 手臂：挂在角色右手侧，由 useFrame 驱动后坐/换弹动画 */}
-      <group ref={weaponRef} position={[-0.38, 1.02, 0.42]}>
-        <WeaponModel muzzleRef={muzzleRef} muzzleLightRef={muzzleLightRef} />
-      </group>
-    </group>
-  );
-}
-
-/* ========================================================================= */
-/* WeaponModel — 步枪 + 双手 + 枪口闪光，第三人称与第一人称共用同一套几何       */
-/* ========================================================================= */
-
-function WeaponModel({
-  muzzleRef,
-  muzzleLightRef,
-}: {
-  muzzleRef: React.RefObject<THREE.Mesh | null>;
-  muzzleLightRef: React.RefObject<THREE.PointLight | null>;
-}) {
-  return (
-    <group>
-      {/* 枪身 */}
-      <mesh castShadow position={[0, 0, 0]}>
-        <boxGeometry args={[0.1, 0.13, 0.52]} />
-        <meshStandardMaterial color="#3a3f47" roughness={0.55} metalness={0.35} />
-      </mesh>
-      {/* 枪管 */}
-      <mesh castShadow position={[0, 0.015, 0.42]}>
-        <boxGeometry args={[0.055, 0.055, 0.34]} />
-        <meshStandardMaterial color="#22262b" roughness={0.4} metalness={0.6} />
-      </mesh>
-      {/* 弹匣 */}
-      <mesh castShadow position={[0, -0.14, 0.02]}>
-        <boxGeometry args={[0.075, 0.2, 0.13]} />
-        <meshStandardMaterial color="#4a3a28" roughness={0.8} />
-      </mesh>
-      {/* 握把 */}
-      <mesh castShadow position={[0, -0.13, -0.14]} rotation={[0.28, 0, 0]}>
-        <boxGeometry args={[0.07, 0.18, 0.1]} />
-        <meshStandardMaterial color="#2e3238" roughness={0.85} />
-      </mesh>
-      {/* 右手 */}
-      <mesh castShadow position={[0.045, -0.1, -0.12]}>
-        <sphereGeometry args={[0.085, 8, 6]} />
-        <meshStandardMaterial color="#f4d2ae" roughness={0.75} />
-      </mesh>
-      {/* 左手（护木） */}
-      <mesh castShadow position={[-0.02, -0.02, 0.3]}>
-        <sphereGeometry args={[0.08, 8, 6]} />
-        <meshStandardMaterial color="#f4d2ae" roughness={0.75} />
-      </mesh>
-      {/* 上机匣导轨 */}
-      <mesh castShadow position={[0, 0.088, 0.02]}>
-        <boxGeometry args={[0.062, 0.04, 0.42]} />
-        <meshStandardMaterial color="#1a1d21" roughness={0.5} metalness={0.7} />
-      </mesh>
-      {/* 红点瞄具：底座 + 镜筒 + 镜片 + 红点 + 护翼 */}
-      <mesh castShadow position={[0, 0.15, 0.02]}>
-        <boxGeometry args={[0.07, 0.1, 0.11]} />
-        <meshStandardMaterial color="#24282d" roughness={0.45} metalness={0.6} />
-      </mesh>
-      <mesh castShadow position={[0, 0.17, 0.055]} rotation={[Math.PI / 2, 0, 0]}>
-        <cylinderGeometry args={[0.042, 0.046, 0.09, 16]} />
-        <meshStandardMaterial color="#1b1f24" roughness={0.35} metalness={0.75} />
-      </mesh>
-      <mesh position={[0, 0.17, 0.102]}>
-        <circleGeometry args={[0.036, 18]} />
-        <meshBasicMaterial color="#9fe6ff" transparent opacity={0.18} depthWrite={false} />
-      </mesh>
-      <mesh position={[0, 0.17, 0.108]}>
-        <circleGeometry args={[0.0065, 8]} />
-        <meshBasicMaterial color="#ff4a3d" transparent opacity={0.95} depthWrite={false} />
-      </mesh>
-      <mesh castShadow position={[-0.053, 0.17, 0.06]}>
-        <boxGeometry args={[0.014, 0.085, 0.075]} />
-        <meshStandardMaterial color="#24282d" roughness={0.5} metalness={0.55} />
-      </mesh>
-      <mesh castShadow position={[0.053, 0.17, 0.06]}>
-        <boxGeometry args={[0.014, 0.085, 0.075]} />
-        <meshStandardMaterial color="#24282d" roughness={0.5} metalness={0.55} />
-      </mesh>
-      {/* 护木 */}
-      <mesh castShadow position={[0, 0.0, 0.28]}>
-        <boxGeometry args={[0.085, 0.08, 0.3]} />
-        <meshStandardMaterial color="#2b3036" roughness={0.7} />
-      </mesh>
-      {/* 枪托 */}
-      <mesh castShadow position={[0, -0.01, -0.36]}>
-        <boxGeometry args={[0.08, 0.13, 0.26]} />
-        <meshStandardMaterial color="#2b3036" roughness={0.75} />
-      </mesh>
-      {/* 枪口闪光 */}
-      <mesh ref={muzzleRef} position={[0, 0.015, 0.62]} visible={false}>
-        <sphereGeometry args={[0.16, 8, 6]} />
-        <meshBasicMaterial color="#ffe9a8" transparent opacity={0.9} depthWrite={false} />
-      </mesh>
-      {/* 枪口点光源：开火瞬间照亮周围墙面，落地后指数衰减 */}
-      <pointLight
-        ref={muzzleLightRef}
-        position={[0, 0.015, 0.66]}
-        color="#ffd9a0"
-        intensity={0}
-        distance={7}
-        decay={2}
-      />
-    </group>
-  );
-}
-
-/* ========================================================================= */
-/* MonsterSlot — AI 小怪固定槽位                                              */
-/* 模型正面同样按 +Z 建模，渲染时补半圈；只消费快照，不参与任何决策            */
-/* ========================================================================= */
-
-function MonsterSlot(props: {
-  slotIndex: number;
-  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
-  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
-}) {
-  const { slotIndex, sceneStateRef, snapHistory } = props;
-  const group = useRef<THREE.Group>(null);
-  const bodyRef = useRef<THREE.Group>(null);
-  const eyesRef = useRef<THREE.Group>(null);
-  /** 上一帧血量，用于识别「刚被打中」 */
-  const lastHpRef = useRef(-1);
-  const flashUntilRef = useRef(0);
-
-  useFrame(() => {
-    if (!group.current) return;
-    const sid = sceneStateRef.current;
-    const monster = pickActor(sid.actors, "monster", slotIndex);
-    if (!monster || monster.hp <= 0) {
-      group.current.visible = false;
-      return;
-    }
-    group.current.visible = true;
-
-    let speed = Math.hypot(monster.velocity.x, monster.velocity.z);
-    const snap = snapHistory.current;
-    if (snap.length >= 2) {
-      const a = snap[snap.length - 2]!;
-      const b = snap[snap.length - 1]!;
-      const actorA = a.actors.get(monster.playerId);
-      const actorB = b.actors.get(monster.playerId);
-      if (actorA && actorB) {
-        const now = performance.now();
-        const elapsed = now - a.receivedAt;
-        const interval = Math.max(1, b.receivedAt - a.receivedAt);
-        let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
-        t = Math.max(0, Math.min(1, t));
-        group.current.position.set(
-          actorA.position.x + (actorB.position.x - actorA.position.x) * t,
-          actorA.position.y + (actorB.position.y - actorA.position.y) * t,
-          actorA.position.z + (actorB.position.z - actorA.position.z) * t,
-        );
-        let yawDiff = actorB.yaw - actorA.yaw;
-        while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
-        while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-        group.current.rotation.y = actorA.yaw + yawDiff * t + MODEL_YAW_OFFSET;
-        speed = Math.hypot(actorB.velocity.x, actorB.velocity.z);
-      } else {
-        group.current.position.set(monster.position.x, monster.position.y, monster.position.z);
-        group.current.rotation.y = monster.yaw + MODEL_YAW_OFFSET;
-      }
-    } else {
-      group.current.position.set(monster.position.x, monster.position.y, monster.position.z);
-      group.current.rotation.y = monster.yaw + MODEL_YAW_OFFSET;
-    }
-
-    // 受击瞬间让红眼熄灭一下，配合命中火星形成「打中了」的读数
-    if (lastHpRef.current >= 0 && monster.hp < lastHpRef.current) {
-      flashUntilRef.current = performance.now() + 90;
-    }
-    lastHpRef.current = monster.hp;
-    if (eyesRef.current) {
-      eyesRef.current.visible = performance.now() >= flashUntilRef.current;
-    }
-
-    // 移动时躯体起伏 + 前倾；静止时缓慢呼吸，避免像被钉住的模型
-    const time = performance.now() / 1000;
-    if (bodyRef.current) {
-      const moving = speed > 0.4;
-      bodyRef.current.position.y = moving
-        ? Math.abs(Math.sin(time * 9)) * Math.min(0.09, speed * 0.028)
-        : Math.sin(time * 2.2) * 0.02;
-      bodyRef.current.rotation.x = -Math.min(0.22, speed * 0.05);
-    }
-  });
-
-  return (
-    <group ref={group} visible={false}>
-      {/* 地面红环：远处一眼区分敌我 */}
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.03, 0]}>
-        <ringGeometry args={[0.5, 0.72, 20]} />
-        <meshBasicMaterial color="#ff3b30" transparent opacity={0.22} depthWrite={false} />
-      </mesh>
-      <group ref={bodyRef}>
-        {/* 双腿：短粗，压低重心 */}
-        <mesh castShadow position={[-0.18, 0.26, 0]}>
-          <capsuleGeometry args={[0.12, 0.3, 2, 6]} />
-          <meshStandardMaterial color="#1b2023" roughness={0.95} />
-        </mesh>
-        <mesh castShadow position={[0.18, 0.26, 0]}>
-          <capsuleGeometry args={[0.12, 0.3, 2, 6]} />
-          <meshStandardMaterial color="#1b2023" roughness={0.95} />
-        </mesh>
-        {/* 躯干：前倾的深色躯体 */}
-        <mesh castShadow position={[0, 0.82, 0]}>
-          <capsuleGeometry args={[0.33, 0.62, 3, 8]} />
-          <meshStandardMaterial color="#2c3236" roughness={0.92} />
-        </mesh>
-        {/* 背甲 */}
-        <mesh castShadow position={[0, 1.02, -0.14]} rotation={[0.25, 0, 0]}>
-          <boxGeometry args={[0.56, 0.34, 0.3]} />
-          <meshStandardMaterial color="#1d2225" roughness={0.85} metalness={0.15} />
-        </mesh>
-        {/* 头 */}
-        <mesh castShadow position={[0, 1.32, 0.1]}>
-          <sphereGeometry args={[0.26, 10, 8]} />
-          <meshStandardMaterial color="#363d42" roughness={0.88} />
-        </mesh>
-        {/* 下颚 */}
-        <mesh castShadow position={[0, 1.2, 0.26]}>
-          <boxGeometry args={[0.24, 0.12, 0.16]} />
-          <meshStandardMaterial color="#d8cfbd" roughness={0.6} />
-        </mesh>
-        {/* 红眼（受击时短暂熄灭） */}
-        <group ref={eyesRef} position={[0, 1.36, 0.28]}>
-          <mesh position={[-0.1, 0, 0]}>
-            <sphereGeometry args={[0.055, 8, 6]} />
-            <meshStandardMaterial
-              color="#ff3b30"
-              emissive="#ff3b30"
-              emissiveIntensity={2.6}
-              roughness={0.2}
-            />
-          </mesh>
-          <mesh position={[0.1, 0, 0]}>
-            <sphereGeometry args={[0.055, 8, 6]} />
-            <meshStandardMaterial
-              color="#ff3b30"
-              emissive="#ff3b30"
-              emissiveIntensity={2.6}
-              roughness={0.2}
-            />
-          </mesh>
-        </group>
-        {/* 双臂前伸，形成扑抓姿态 */}
-        <mesh castShadow position={[-0.38, 0.92, 0.22]} rotation={[1.05, 0, 0.2]}>
-          <boxGeometry args={[0.12, 0.5, 0.12]} />
-          <meshStandardMaterial color="#262c30" roughness={0.9} />
-        </mesh>
-        <mesh castShadow position={[0.38, 0.92, 0.22]} rotation={[1.05, 0, -0.2]}>
-          <boxGeometry args={[0.12, 0.5, 0.12]} />
-          <meshStandardMaterial color="#262c30" roughness={0.9} />
-        </mesh>
-        {/* 爪尖 */}
-        <mesh castShadow position={[-0.4, 0.78, 0.5]}>
-          <coneGeometry args={[0.07, 0.18, 6]} />
-          <meshStandardMaterial color="#c9c2b2" roughness={0.45} metalness={0.3} />
-        </mesh>
-        <mesh castShadow position={[0.4, 0.78, 0.5]}>
-          <coneGeometry args={[0.07, 0.18, 6]} />
-          <meshStandardMaterial color="#c9c2b2" roughness={0.45} metalness={0.3} />
-        </mesh>
-      </group>
-    </group>
-  );
-}
-
-/* ========================================================================= */
-/* Effect — 快照历史管理 + hitstop 触发 + 动态效果对象                        */
-/* 一个空 JSX 的 R3F 组件，useFrame 里做所有逻辑                              */
-/* ========================================================================= */
-
-/* ========================================================================= */
-/* Effect — 快照历史 + 震屏 + 对象池化的弹道/火花/弹孔/弹壳                     */
-/* 参考单文件实现的 SoA 粒子池：所有效果对象预先创建，运行时只改属性，          */
-/* 不再每次开火 new/dispose，避免高频射击时 GC 抖动。                          */
-/* ========================================================================= */
-
-const TRACER_POOL_SIZE = 28;
-const SPARK_POOL_SIZE = 16;
-const DECAL_POOL_SIZE = 64;
-const SHELL_POOL_SIZE = 20;
-const SPARK_PARTICLES = 14;
-const TRACER_LIFE_MS = 200;
-const SPARK_LIFE_MS = 420;
-const DECAL_LIFE_MS = 7000;
-const SHELL_LIFE_MS = 1400;
-
-interface TracerItem {
-  group: THREE.Group;
-  main: THREE.Line;
-  mainMat: THREE.LineBasicMaterial;
-  glow: THREE.Line;
-  glowMat: THREE.LineBasicMaterial;
-  head: THREE.Mesh;
-  headMat: THREE.MeshBasicMaterial;
-  tail: THREE.Mesh;
-  tailMat: THREE.MeshBasicMaterial;
-  startAt: number;
-  active: boolean;
-}
-
-interface SparkItem {
-  points: THREE.Points;
-  positions: Float32Array;
-  velocities: Float32Array;
-  material: THREE.PointsMaterial;
-  startAt: number;
-  active: boolean;
-}
-
-interface DecalItem {
-  mesh: THREE.Mesh;
-  /** 每种材质一份纹理，运行时根据 surfaceKind 切换 */
-  materials: Record<string, THREE.MeshBasicMaterial>;
-  startAt: number;
-  active: boolean;
-  /** 当前贴花的旋转角（绕法线），用于随机化 */
-  rotationAngle: number;
-}
-
-interface ShellItem {
-  mesh: THREE.Mesh;
-  velocity: THREE.Vector3;
-  spin: THREE.Vector3;
-  startAt: number;
-  active: boolean;
-}
-
-function Effect(props: {
-  sceneStateRef: React.MutableRefObject<GameSceneProps["sceneStateRef"]["current"]>;
-  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
-  lastPushedServerTime: React.MutableRefObject<number>;
-  shakeRef: React.MutableRefObject<HitstopRef["current"]>;
-  look: LookRef;
-}) {
-  const { sceneStateRef, snapHistory, lastPushedServerTime, shakeRef, look } = props;
-  const effectsGroup = useRef<THREE.Group>(null);
-  const camera = useThree((state) => state.camera);
-  const muzzleWorld = useRef(new THREE.Vector3());
-  /** 弹孔默认朝向 +Z（CircleGeometry 默认面朝 +Z） */
-  const DEFAULT_DECAL_FORWARD = useRef(new THREE.Vector3(0, 0, 1));
-  /** 帧内复用的临时向量，避免每帧 new */
-  const tempVec3 = useRef(new THREE.Vector3());
-  const pools = useRef<{
-    tracers: TracerItem[];
-    sparks: SparkItem[];
-    decals: DecalItem[];
-    shells: ShellItem[];
-  }>({ tracers: [], sparks: [], decals: [], shells: [] });
-  const cursor = useRef({ tracer: 0, spark: 0, decal: 0, shell: 0 });
-  const lastShotId = useRef(0);
-  const lastHitId = useRef(0);
-  const lastShellShotAt = useRef(0);
-
-  // ---------- 池初始化（只执行一次）----------
-  useEffect(() => {
-    const group = effectsGroup.current;
-    if (!group) return;
-    const disposables: Array<{ dispose(): void }> = [];
-    const created: THREE.Object3D[] = [];
-
-    const tracers: TracerItem[] = [];
-    for (let index = 0; index < TRACER_POOL_SIZE; index += 1) {
-      const mainArr = new Float32Array(6);
-      const glowArr = new Float32Array(6);
-      const mainGeo = new THREE.BufferGeometry();
-      mainGeo.setAttribute("position", new THREE.BufferAttribute(mainArr, 3));
-      const glowGeo = new THREE.BufferGeometry();
-      glowGeo.setAttribute("position", new THREE.BufferAttribute(glowArr, 3));
-      const mainMat = new THREE.LineBasicMaterial({
-        color: "#fff4b8",
-        transparent: true,
-        opacity: 0.9,
-        depthWrite: false,
-      });
-      const glowMat = new THREE.LineBasicMaterial({
-        color: "#ff8c4a",
-        transparent: true,
-        opacity: 0.35,
-        depthWrite: false,
-      });
-      const headMat = new THREE.MeshBasicMaterial({
-        color: "#ffe98a",
-        transparent: true,
-        opacity: 1,
-        depthWrite: false,
-      });
-      const tailMat = new THREE.MeshBasicMaterial({
-        color: "#ff8c4a",
-        transparent: true,
-        opacity: 0.6,
-        depthWrite: false,
-      });
-      const headGeo = new THREE.SphereGeometry(0.11, 6, 5);
-      const tailGeo = new THREE.SphereGeometry(0.09, 6, 5);
-      const main = new THREE.Line(mainGeo, mainMat);
-      const glow = new THREE.Line(glowGeo, glowMat);
-      const head = new THREE.Mesh(headGeo, headMat);
-      const tail = new THREE.Mesh(tailGeo, tailMat);
-      const tracersGroup = new THREE.Group();
-      tracersGroup.add(main, glow, head, tail);
-      tracersGroup.visible = false;
-      group.add(tracersGroup);
-      created.push(tracersGroup);
-      disposables.push(mainGeo, glowGeo, mainMat, glowMat, headGeo, headMat, tailGeo, tailMat);
-      tracers.push({
-        group: tracersGroup,
-        main,
-        mainMat,
-        glow,
-        glowMat,
-        head,
-        headMat,
-        tail,
-        tailMat,
-        startAt: 0,
-        active: false,
-      });
-    }
-
-    const palette = [new THREE.Color("#ffe98a"), new THREE.Color("#ff8c4a"), new THREE.Color("#ffffff")];
-    const sparks: SparkItem[] = [];
-    for (let index = 0; index < SPARK_POOL_SIZE; index += 1) {
-      const positions = new Float32Array(SPARK_PARTICLES * 3);
-      const colors = new Float32Array(SPARK_PARTICLES * 3);
-      const velocities = new Float32Array(SPARK_PARTICLES * 3);
-      for (let particle = 0; particle < SPARK_PARTICLES; particle += 1) {
-        const color = palette[particle % palette.length]!;
-        colors[particle * 3] = color.r;
-        colors[particle * 3 + 1] = color.g;
-        colors[particle * 3 + 2] = color.b;
-      }
-      const geometry = new THREE.BufferGeometry();
-      geometry.setAttribute("position", new THREE.BufferAttribute(positions, 3));
-      geometry.setAttribute("color", new THREE.BufferAttribute(colors, 3));
-      const material = new THREE.PointsMaterial({
-        size: 0.26,
-        vertexColors: true,
-        transparent: true,
-        opacity: 1,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-      });
-      const points = new THREE.Points(geometry, material);
-      points.visible = false;
-      group.add(points);
-      created.push(points);
-      disposables.push(geometry, material);
-      sparks.push({ points, positions, velocities, material, startAt: 0, active: false });
-    }
-
-    const decalGeo = new THREE.CircleGeometry(0.15, 16);
-    disposables.push(decalGeo);
-    // 为每种 surfaceKind 生成纹理 + 材质，运行时切换
-    const decalSurfaces: Record<string, THREE.MeshBasicMaterial> = {};
-    const SURFACE_KEYS = ["concrete", "wood", "metal", "grass", "fabric", "plastic", "stone"] as const;
-    for (const key of SURFACE_KEYS) {
-      const tex = decalTexture(key);
-      decalSurfaces[key] = new THREE.MeshBasicMaterial({
-        map: tex ?? undefined,
-        transparent: true,
-        opacity: 1,
-        depthWrite: false,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-        polygonOffsetUnits: -1,
-        side: THREE.DoubleSide,
-      });
-      disposables.push(decalSurfaces[key]);
-    }
-    const decals: DecalItem[] = [];
-    for (let index = 0; index < DECAL_POOL_SIZE; index += 1) {
-      const mesh = new THREE.Mesh(decalGeo, decalSurfaces.concrete);
-      mesh.visible = false;
-      group.add(mesh);
-      created.push(mesh);
-      decals.push({ mesh, materials: decalSurfaces, startAt: 0, active: false, rotationAngle: 0 });
-    }
-
-    const shellGeo = new THREE.BoxGeometry(0.03, 0.03, 0.07);
-    const shellMat = new THREE.MeshBasicMaterial({ color: "#e0b455" });
-    disposables.push(shellGeo, shellMat);
-    const shells: ShellItem[] = [];
-    for (let index = 0; index < SHELL_POOL_SIZE; index += 1) {
-      const mesh = new THREE.Mesh(shellGeo, shellMat);
-      mesh.visible = false;
-      group.add(mesh);
-      created.push(mesh);
-      shells.push({
-        mesh,
-        velocity: new THREE.Vector3(),
-        spin: new THREE.Vector3(),
-        startAt: 0,
-        active: false,
-      });
-    }
-
-    pools.current = { tracers, sparks, decals, shells };
-    return () => {
-      // React StrictMode 开发期会 mount → cleanup → mount，
-      // 必须把对象从场景移除再释放，否则第二套池会引用已销毁的几何体。
-      for (const object of created) group.remove(object);
-      pools.current = { tracers: [], sparks: [], decals: [], shells: [] };
-      for (const item of disposables) item.dispose();
-    };
-  }, []);
-
-  useFrame((_, deltaRaw) => {
-    const sid = sceneStateRef.current;
-    const now = performance.now();
-    const dt = Math.min(deltaRaw, 0.05);
-    const pool = pools.current;
-
-    // ---------- 1) 快照历史 ----------
-    if (sid.serverNow !== lastPushedServerTime.current) {
-      lastPushedServerTime.current = sid.serverNow;
-      const map = new Map<string, ActorSnapshot>();
-      for (const a of sid.actors) map.set(a.playerId, a);
-      snapHistory.current.push({
-        actors: map,
-        receivedAt: performance.now(),
-        serverTimeMs: sid.serverNow,
-      });
-      // 只保留最近 4 帧（~267ms @15Hz）
-      if (snapHistory.current.length > 4) snapHistory.current.shift();
-    }
-
-    // ---------- 2) 命中震屏：hits 数组增长时给一次衰减震动 ----------
-    if (sid.hits.length > shakeRef.current.lastHitCount) {
-      shakeRef.current.intensity = 0.45;
-      shakeRef.current.time = performance.now();
-      shakeRef.current.lastHitCount = sid.hits.length;
-    } else if (sid.hits.length < shakeRef.current.lastHitCount) {
-      shakeRef.current.lastHitCount = sid.hits.length;
-    }
-
-    // ---------- 3) 新弹道入池 ----------
-    for (const shot of sid.shots) {
-      if (shot.id <= lastShotId.current) continue;
-      lastShotId.current = Math.max(lastShotId.current, shot.id);
-      if (pool.tracers.length === 0) break;
-      const item = pool.tracers[cursor.current.tracer % pool.tracers.length]!;
-      cursor.current.tracer += 1;
-      const cfg = weaponVisual(shot.weapon);
-      item.mainMat.color.set(cfg.tracer);
-      item.glowMat.color.set(cfg.glow);
-      item.headMat.color.set(cfg.tracer);
-      item.tailMat.color.set(cfg.glow);
-      // 本地弹道从枪口出发；远端仍用服务端权威起点，避免每帧同步枪口位姿
-      let startX = shot.from.x;
-      let startY = shot.from.y;
-      let startZ = shot.from.z;
-      if (shot.local) {
-        const offset = look.current.ads ? MUZZLE_OFFSET_ADS : MUZZLE_OFFSET_HIP;
-        muzzleWorld.current.copy(offset).applyQuaternion(camera.quaternion).add(camera.position);
-        startX = muzzleWorld.current.x;
-        startY = muzzleWorld.current.y;
-        startZ = muzzleWorld.current.z;
-      }
-      const mainAttr = item.main.geometry.getAttribute("position") as THREE.BufferAttribute;
-      const glowAttr = item.glow.geometry.getAttribute("position") as THREE.BufferAttribute;
-      mainAttr.setXYZ(0, startX, startY, startZ);
-      mainAttr.setXYZ(1, shot.to.x, shot.to.y, shot.to.z);
-      mainAttr.needsUpdate = true;
-      glowAttr.setXYZ(0, startX, startY, startZ);
-      glowAttr.setXYZ(1, shot.to.x, shot.to.y, shot.to.z);
-      glowAttr.needsUpdate = true;
-      item.head.position.set(shot.to.x, shot.to.y, shot.to.z);
-      item.tail.position.set(startX, startY, startZ);
-      item.group.visible = true;
-      item.startAt = now;
-      item.active = true;
-
-      // 命中场景 → 弹孔（优先用服务端返回的法线，没有则跳过）
-      if (shot.impact && shot.hitNormal && pool.decals.length > 0) {
-        const decal = pool.decals[cursor.current.decal % pool.decals.length]!;
-        cursor.current.decal += 1;
-        // 切材质：优先用服务端返回的 surface，fallback concrete
-        const surface = shot.hitSurface ?? "concrete";
-        const material = decal.materials[surface] ?? decal.materials.concrete;
-        if (decal.mesh.material !== material) decal.mesh.material = material!;
-        // 位置 + 微偏移（避免整齐）
-        decal.mesh.position.set(
-          shot.to.x + (Math.random() - 0.5) * 0.03,
-          shot.to.y + (Math.random() - 0.5) * 0.03,
-          shot.to.z + (Math.random() - 0.5) * 0.03,
-        );
-        // 法线 → 贴花朝向（setFromUnitVectors 默认 +Z 方向旋转到法线方向）
-        const n = shot.hitNormal;
-        const normalVec = tempVec3.current.set(n.x, n.y, n.z);
-        decal.mesh.quaternion.setFromUnitVectors(DEFAULT_DECAL_FORWARD.current, normalVec);
-        // 绕法线随机旋转（让弹孔不整齐）
-        decal.rotationAngle = Math.random() * Math.PI * 2;
-        decal.mesh.rotateOnAxis(normalVec, decal.rotationAngle);
-        // 尺寸随机
-        const scale = 0.6 + Math.random() * 0.7;
-        decal.mesh.scale.setScalar(scale);
-        decal.mesh.visible = true;
-        decal.startAt = now;
-        decal.active = true;
-      }
-    }
-
-    // ---------- 4) 新命中火花入池 ----------
-    for (const hit of sid.hits) {
-      if (hit.id <= lastHitId.current) continue;
-      lastHitId.current = Math.max(lastHitId.current, hit.id);
-      if (pool.sparks.length === 0) break;
-      const spark = pool.sparks[cursor.current.spark % pool.sparks.length]!;
-      cursor.current.spark += 1;
-      spark.positions.fill(0);
-      for (let particle = 0; particle < SPARK_PARTICLES; particle += 1) {
-        const theta = Math.random() * Math.PI * 2;
-        const phi = Math.acos(2 * Math.random() - 1);
-        const speed = 2 + Math.random() * 3;
-        spark.velocities[particle * 3] = Math.sin(phi) * Math.cos(theta) * speed;
-        spark.velocities[particle * 3 + 1] = Math.cos(phi) * speed * 0.5 + 1.5;
-        spark.velocities[particle * 3 + 2] = Math.sin(phi) * Math.sin(theta) * speed;
-      }
-      const attr = spark.points.geometry.getAttribute("position") as THREE.BufferAttribute;
-      attr.needsUpdate = true;
-      spark.points.position.set(hit.position.x, hit.position.y, hit.position.z);
-      spark.material.opacity = 1;
-      spark.points.visible = true;
-      spark.startAt = now;
-      spark.active = true;
-    }
-
-    // ---------- 5) 本地开火弹壳 ----------
-    if (sid.localShotAt !== lastShellShotAt.current) {
-      lastShellShotAt.current = sid.localShotAt;
-      const local = sid.actors.find(
-        (actor) => actor.playerId === sid.localPlayerId && (actor.kind ?? "player") === "player",
-      );
-      if (local && pool.shells.length > 0) {
-        const shell = pool.shells[cursor.current.shell % pool.shells.length]!;
-        cursor.current.shell += 1;
-        const yaw = local.yaw;
-        const rightX = Math.cos(yaw);
-        const rightZ = -Math.sin(yaw);
-        const forwardX = -Math.sin(yaw);
-        const forwardZ = -Math.cos(yaw);
-        shell.mesh.position.set(
-          local.position.x + rightX * 0.42 + forwardX * 0.3,
-          local.position.y + 1.15,
-          local.position.z + rightZ * 0.42 + forwardZ * 0.3,
-        );
-        shell.velocity.set(
-          rightX * 2.4 + forwardX * 0.4 + (Math.random() - 0.5) * 0.4,
-          2.4 + Math.random() * 0.8,
-          rightZ * 2.4 + forwardZ * 0.4 + (Math.random() - 0.5) * 0.4,
-        );
-        shell.spin.set(Math.random() * 12, Math.random() * 12, Math.random() * 12);
-        shell.mesh.visible = true;
-        shell.startAt = now;
-        shell.active = true;
-      }
-    }
-
-    // ---------- 6) 动画与回收 ----------
-    for (const item of pool.tracers) {
-      if (!item.active) continue;
-      const age = now - item.startAt;
-      if (age >= TRACER_LIFE_MS) {
-        item.active = false;
-        item.group.visible = false;
-        continue;
-      }
-      const fade = 1 - age / TRACER_LIFE_MS;
-      item.mainMat.opacity = fade * 0.9;
-      item.glowMat.opacity = fade * 0.35;
-      item.headMat.opacity = fade;
-      item.tailMat.opacity = fade * 0.6;
-    }
-
-    for (const spark of pool.sparks) {
-      if (!spark.active) continue;
-      const age = now - spark.startAt;
-      if (age >= SPARK_LIFE_MS) {
-        spark.active = false;
-        spark.points.visible = false;
-        continue;
-      }
-      for (let particle = 0; particle < SPARK_PARTICLES; particle += 1) {
-        spark.velocities[particle * 3 + 1]! -= 9.8 * dt;
-        spark.positions[particle * 3]! += spark.velocities[particle * 3]! * dt;
-        spark.positions[particle * 3 + 1]! += spark.velocities[particle * 3 + 1]! * dt;
-        spark.positions[particle * 3 + 2]! += spark.velocities[particle * 3 + 2]! * dt;
-      }
-      (spark.points.geometry.getAttribute("position") as THREE.BufferAttribute).needsUpdate = true;
-      spark.material.opacity = Math.max(0, 1 - age / SPARK_LIFE_MS);
-    }
-
-    for (const decal of pool.decals) {
-      if (!decal.active) continue;
-      const age = now - decal.startAt;
-      if (age >= DECAL_LIFE_MS) {
-        decal.active = false;
-        decal.mesh.visible = false;
-        continue;
-      }
-      // 淡出：最后 900ms 线性衰减
-      const mat = decal.mesh.material as THREE.MeshBasicMaterial;
-      if (age > DECAL_LIFE_MS - 900) {
-        mat.opacity = 1 * (1 - (age - (DECAL_LIFE_MS - 900)) / 900);
-      } else {
-        mat.opacity = 1;
-      }
-    }
-
-    for (const shell of pool.shells) {
-      if (!shell.active) continue;
-      const age = now - shell.startAt;
-      if (age >= SHELL_LIFE_MS) {
-        shell.active = false;
-        shell.mesh.visible = false;
-        continue;
-      }
-      shell.velocity.y -= 12 * dt;
-      shell.mesh.position.addScaledVector(shell.velocity, dt);
-      if (shell.mesh.position.y < 0.04) {
-        shell.mesh.position.y = 0.04;
-        shell.velocity.y *= -0.32;
-        shell.velocity.x *= 0.55;
-        shell.velocity.z *= 0.55;
-      }
-      shell.mesh.rotation.x += shell.spin.x * dt;
-      shell.mesh.rotation.y += shell.spin.y * dt;
-      shell.mesh.rotation.z += shell.spin.z * dt;
-    }
-  });
-
-  return <group ref={effectsGroup} />;
-}
-
-/* ========================================================================= */
 /* PostFX — 画质档位后处理：high 档 SSAO + Bloom，medium/low 直接渲染          */
 /* 低性能设备（核显/headless）默认 medium，避免 bloom 把帧率打穿。             */
 /* ========================================================================= */
@@ -4042,7 +2989,7 @@ function PostFX({ quality }: { quality: QualityTier }) {
     }
     if (preset.bloom) {
       instance.addPass(
-        new UnrealBloomPass(new THREE.Vector2(size.width, size.height), 0.28, 0.6, 0.85),
+        new UnrealBloomPass(new THREE.Vector2(size.width, size.height), 0.32, 0.7, 0.82),
       );
     }
     instance.addPass(new OutputPass());
@@ -4175,16 +3122,19 @@ function RenderBudget({
       const current = gl.getPixelRatio();
       if (current > floor + 0.05) {
         apply(Math.max(floor, current - dprStep));
-        cooldownUntil.current = now + 4000;
+        cooldownUntil.current = now + 6000;
       } else if (auto) {
         onAutoDowngrade();
-        cooldownUntil.current = now + 4000;
+        cooldownUntil.current = now + 6000;
       }
-    } else if (highWindows.current >= 8) {
+    } else if (highWindows.current >= 12) {
+      // 连续 12 秒稳定高帧才升分辨率，并进入 8 秒冷却：
+      // 避免在 60FPS 边缘来回缩放（分辨率反复重建会带来周期性卡顿/闪烁）。
       highWindows.current = 0;
       const current = gl.getPixelRatio();
       if (current < budgetCap - 0.05) {
         apply(Math.min(budgetCap, current + dprStep));
+        cooldownUntil.current = now + 8000;
       }
     }
   });
@@ -4373,163 +3323,5 @@ function VignetteOverlay(props: {
         zIndex: 5,
       }}
     />
-  );
-}
-
-/* ========================================================================= */
-/* ActorMesh — 本地输入预测 + 远端快照插值                                        */
-/* ========================================================================= */
-
-function ActorMesh({
-  actor,
-  role,
-  isLocal,
-  connected,
-  look,
-  keys,
-  isLocalBoss,
-  snapHistory,
-  hitstopRef,
-  localState,
-}: {
-  actor: ActorSnapshot;
-  role: "boss" | "guard" | "spectator";
-  isLocal: boolean;
-  connected: boolean;
-  look: LookRef;
-  keys: Set<string>;
-  isLocalBoss: boolean;
-  snapHistory: React.MutableRefObject<SnapshotFrame[]>;
-  hitstopRef: HitstopRef;
-  /** 本地角色：共享的 LocalMotionState；远端角色传 null */
-  localState: React.MutableRefObject<{ pos: THREE.Vector3; grounded: boolean }> | null;
-}) {
-  const group = useRef<THREE.Group>(null);
-  const remotePredicted = useRef(new THREE.Vector3(actor.position.x, actor.position.y, actor.position.z));
-
-  useEffect(() => {
-    remotePredicted.current.set(actor.position.x, actor.position.y, actor.position.z);
-  }, [actor.playerId]);
-
-  useFrame((_, delta) => {
-    if (!group.current) return;
-    const snap = snapHistory.current;
-
-    if (isLocal && localState) {
-      group.current.position.copy(localState.current.pos);
-      group.current.rotation.y = look.current.yaw;
-    } else {
-      // ---------- 远端 Actor：快照插值 ----------
-      if (snap.length >= 2) {
-        const a = snap[snap.length - 2]!;
-        const b = snap[snap.length - 1]!;
-        const actorA = a.actors.get(actor.playerId);
-        const actorB = b.actors.get(actor.playerId);
-        if (actorA && actorB) {
-          const now = performance.now();
-          const elapsed = now - a.receivedAt;
-          const interval = Math.max(1, b.receivedAt - a.receivedAt);
-          let t = (elapsed - PROTOCOL.INTERP_DELAY_MS) / interval;
-          t = Math.max(0, Math.min(1, t));
-          remotePredicted.current.set(
-            actorA.position.x + (actorB.position.x - actorA.position.x) * t,
-            actorA.position.y + (actorB.position.y - actorA.position.y) * t,
-            actorA.position.z + (actorB.position.z - actorA.position.z) * t,
-          );
-          group.current.position.copy(remotePredicted.current);
-          let yawDiff = actorB.yaw - actorA.yaw;
-          while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
-          while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
-          group.current.rotation.y = actorA.yaw + yawDiff * t;
-        } else {
-          group.current.position.copy(actor.position);
-          group.current.rotation.y = actor.yaw;
-        }
-      } else {
-        group.current.position.copy(actor.position);
-        group.current.rotation.y = actor.yaw;
-      }
-    }
-  });
-
-  const isBoss = role === "boss";
-  const bossPhaseColor = ["#cf6357", "#e08a3f", "#f2c14e"][
-    Math.min(2, Math.max(0, actor.bossPhase - 1))
-  ];
-  const color = isBoss ? bossPhaseColor : isLocal ? "#f5bf4f" : "#4f82c3";
-
-  // 武器朝向：跟随 yaw 旋转
-  const gunYaw = isLocal ? look.current.yaw : actor.yaw;
-  const gunYawDeg = (gunYaw * 180) / Math.PI;
-
-  return (
-    <group
-      ref={group}
-      position={[actor.position.x, actor.position.y, actor.position.z]}
-      visible={connected}
-    >
-      {/* 灼烧光环 */}
-      {actor.burnUntilMs > 0 && (
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.045, 0]}>
-          <ringGeometry args={[isBoss ? 2.3 : 0.8, isBoss ? 2.7 : 1.05, 32]} />
-          <meshBasicMaterial color="#ff8a3d" transparent opacity={0.85} />
-        </mesh>
-      )}
-      {/* 本地标识环 */}
-      {isLocal && (
-        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.04, 0]}>
-          <ringGeometry args={[isBoss ? 2.2 : 0.75, isBoss ? 2.5 : 0.95, 32]} />
-          <meshBasicMaterial color="#fff4a8" transparent opacity={0.9} />
-        </mesh>
-      )}
-      {isBoss ? (
-        <>
-          <mesh castShadow position={[0, 2.1, 0]}>
-            <sphereGeometry args={[1.9, 16, 12]} />
-            <meshStandardMaterial color={color} roughness={0.65} />
-          </mesh>
-          <mesh castShadow position={[0, 3.8, -0.2]}>
-            <sphereGeometry args={[1.1, 16, 12]} />
-            <meshStandardMaterial color="#e78569" roughness={0.7} />
-          </mesh>
-          {/* 尖角 */}
-          <mesh castShadow position={[-0.6, 4.6, -0.4]} rotation={[0.3, 0, 0.4]}>
-            <coneGeometry args={[0.22, 0.8, 8]} />
-            <meshStandardMaterial color="#6e3a33" />
-          </mesh>
-          <mesh castShadow position={[0.6, 4.6, -0.4]} rotation={[0.3, 0, -0.4]}>
-            <coneGeometry args={[0.22, 0.8, 8]} />
-            <meshStandardMaterial color="#6e3a33" />
-          </mesh>
-        </>
-      ) : (
-        <>
-          {/* 身体 */}
-          <mesh castShadow position={[0, 1.05, 0]}>
-            <capsuleGeometry args={[0.46, 1.05, 4, 10]} />
-            <meshStandardMaterial color={color} roughness={0.65} />
-          </mesh>
-          {/* 头 */}
-          <mesh castShadow position={[0, 2.02, 0]}>
-            <sphereGeometry args={[0.4, 12, 10]} />
-            <meshStandardMaterial color="#f4d2ae" roughness={0.7} />
-          </mesh>
-          {/* 武器（挂在身体前侧，跟随 yaw 旋转） */}
-          <group
-            position={[0, 1.3, 0]}
-            rotation={[0, gunYaw, 0]}
-          >
-            <mesh castShadow position={[0.28, 0, 0.45]} rotation={[-Math.PI / 2, 0, 0]}>
-              <boxGeometry args={[0.08, 0.6, 0.08]} />
-              <meshStandardMaterial color="#2a2a30" roughness={0.5} metalness={0.3} />
-            </mesh>
-            <mesh castShadow position={[0.28, -0.05, 0.6]} rotation={[-Math.PI / 2, 0, 0]}>
-              <boxGeometry args={[0.06, 0.3, 0.06]} />
-              <meshStandardMaterial color="#1a1a20" roughness={0.5} metalness={0.2} />
-            </mesh>
-          </group>
-        </>
-      )}
-    </group>
   );
 }

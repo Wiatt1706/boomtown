@@ -188,7 +188,8 @@ export function simulate(options: SimOptions = {}): SimResult {
 
       let move = { x: 0, z: 0 };
       if (assault) {
-        if (distance > ASSAULT_RANGE_M) move = toward;
+        // 提前 1.2m 收脚：地面有摩擦，松开方向键后会滑行约 v/friction，模拟真人提前刹车
+        if (distance > ASSAULT_RANGE_M + 1.2) move = toward;
         else if (distance < RETREAT_RANGE_M) move = { x: -toward.x, z: -toward.z };
       }
 

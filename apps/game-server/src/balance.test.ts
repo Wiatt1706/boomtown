@@ -20,7 +20,7 @@ test("9 守卫机械上界回合落在 3～6 分钟目标附近", () => {
     (result.p3AtMs as number) < result.durationMs,
     "30% 阶段必须在击破前到达",
   );
-  assert.equal(result.bossMaxHp, 180_000, "9 人基准血量应为 180000");
+  assert.equal(result.bossMaxHp, 360_000, "9 人基准血量应为 360000");
 });
 
 test("人数线性缩放：3 守卫与 9 守卫的 TTK 偏差在 35% 以内", () => {
@@ -32,5 +32,5 @@ test("人数线性缩放：3 守卫与 9 守卫的 TTK 偏差在 35% 以内", ()
     ratio > 0.65 && ratio < 1.35,
     `3 守卫/9 守卫 TTK 比 ${ratio.toFixed(2)} 超出 0.65～1.35`,
   );
-  assert.equal(three.bossMaxHp, 60_000, "3 守卫血量应为 9 人基准的 1/3");
+  assert.equal(three.bossMaxHp, 120_000, "3 守卫血量应为 9 人基准的 1/3");
 });

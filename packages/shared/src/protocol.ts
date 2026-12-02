@@ -4,7 +4,7 @@ import { z } from "zod";
  * V3 JSON 协议契约。高频输入后续可改为二进制编码，但事件语义保持不变。
  * IP 由服务端从连接读取，客户端消息不接受自报 IP。
  */
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 5;
 
 export const ROOM_PHASE = {
   PREPARING: "PREPARING",
@@ -131,7 +131,6 @@ export const ActorSnapshotSchema = z.object({
   hp: z.number().nonnegative(),
   maxHp: z.number().positive(),
   weapon: WeaponMessageSchema,
-  weaponName: z.string().min(1),
   magazine: z.number().int().nonnegative(),
   reserve: z.number().int().nonnegative().nullable(),
   /** 0 表示未换弹；否则为完成换弹的服务端时间 */
@@ -140,8 +139,17 @@ export const ActorSnapshotSchema = z.object({
   bossPhase: z.number().int().min(1).max(3),
   /** 灼烧结束的服务端时间；0 表示未处于灼烧。 */
   burnUntilMs: z.number().int().nonnegative(),
+  /** Boss 硬直结束的服务端时间；0 表示未硬直，其他角色恒为 0。 */
+  stunnedUntilMs: z.number().int().nonnegative().default(0),
 });
 export type ActorSnapshot = z.infer<typeof ActorSnapshotSchema>;
+
+/** 飞行中的 Boss 导弹（服务端权威，客户端只负责渲染与本地插值）。 */
+export const MissileSnapshotSchema = z.object({
+  id: z.string().min(1),
+  position: Vec3MessageSchema,
+});
+export type MissileSnapshot = z.infer<typeof MissileSnapshotSchema>;
 
 /* ----------------------------- Client events ----------------------------- */
 
@@ -192,6 +200,15 @@ export const LeaveEventSchema = z.object({
   type: z.literal("leave"),
 });
 
+/**
+ * 测试模式专用：自由切换 Boss / 守卫角色。
+ * 服务端仅在非生产环境接受；用于本地联调与验收，不参与正式玩法。
+ */
+export const DebugSetRoleEventSchema = z.object({
+  type: z.literal("debug_set_role"),
+  role: z.enum(["boss", "guard"]),
+});
+
 export const ClientEventSchema = z.discriminatedUnion("type", [
   JoinEventSchema,
   InputEventSchema,
@@ -200,6 +217,7 @@ export const ClientEventSchema = z.discriminatedUnion("type", [
   InteractEventSchema,
   PingEventSchema,
   LeaveEventSchema,
+  DebugSetRoleEventSchema,
 ]);
 export type ClientEvent = z.infer<typeof ClientEventSchema>;
 
@@ -220,6 +238,8 @@ export const SnapshotEventSchema = z.object({
   tick: z.number().int().nonnegative(),
   room: RoomSnapshotSchema,
   actors: z.array(ActorSnapshotSchema),
+  /** 飞行中的 Boss 导弹；空数组时客户端不渲染任何导弹。 */
+  missiles: z.array(MissileSnapshotSchema).default([]),
 });
 
 export const PhaseChangedEventSchema = z.object({
@@ -335,6 +355,27 @@ export const ShotFiredEventSchema = z.object({
   hitNormal: Vec3MessageSchema.optional(),
   /** 命中的表面材质类型（用于客户端弹孔贴花样式） */
   hitSurface: z.enum(["concrete", "wood", "metal", "grass", "fabric", "plastic", "stone"]).optional(),
+  /** 命中部位：弱点/核心/拦截导弹，用于差异化命中反馈。 */
+  hitZone: z.enum(["body", "head", "core", "missile"]).optional(),
+});
+
+/** Boss 导弹爆炸：命中、撞墙或被打爆时广播，客户端据此播放爆炸表现。 */
+export const MissileDetonatedEventSchema = z.object({
+  type: z.literal("missile_detonated"),
+  missileId: z.string().min(1),
+  position: Vec3MessageSchema,
+  radius: z.number().positive(),
+  /** true 表示被守卫子弹拦截，未造成伤害 */
+  intercepted: z.boolean(),
+  atMs: z.number().int().nonnegative(),
+});
+
+/** Boss 弱点被持续命中后进入硬直：服务端权威，客户端用于 HUD 与音效。 */
+export const BossStunnedEventSchema = z.object({
+  type: z.literal("boss_stunned"),
+  bossId: z.string().min(1),
+  untilMs: z.number().int().nonnegative(),
+  atMs: z.number().int().nonnegative(),
 });
 
 /** AI 小怪近战命中守卫：服务端权威伤害，客户端只做反馈。 */
@@ -403,6 +444,8 @@ export const ServerEventSchema = z.discriminatedUnion("type", [
   SkillStartedEventSchema,
   BossPhaseChangedEventSchema,
   ShotFiredEventSchema,
+  MissileDetonatedEventSchema,
+  BossStunnedEventSchema,
   MonsterAttackEventSchema,
   InteractResolvedEventSchema,
   ScenePendingEventSchema,

@@ -33,6 +33,8 @@ export type GuardDownEvent = Extract<ServerEvent, { type: "guard_down" }>;
 export type PlayerRespawnedEvent = Extract<ServerEvent, { type: "player_respawned" }>;
 export type RoundStartedEvent = Extract<ServerEvent, { type: "round_started" }>;
 export type PhaseChangedEvent = Extract<ServerEvent, { type: "phase_changed" }>;
+export type MissileDetonatedEvent = Extract<ServerEvent, { type: "missile_detonated" }>;
+export type BossStunnedEvent = Extract<ServerEvent, { type: "boss_stunned" }>;
 
 /** 客户端瞄准状态；由镜头写入，渲染与输入共用同一份朝向。 */
 export interface LookState {
@@ -74,6 +76,8 @@ interface NetworkCallbacks {
   onWelcome(event: WelcomeEvent): void;
   onSnapshot(event: SnapshotEvent): void;
   onShot(event: ShotEvent): void;
+  onMissileDetonated(event: MissileDetonatedEvent): void;
+  onBossStunned(event: BossStunnedEvent): void;
   onMonsterAttack(event: MonsterAttackEvent): void;
   onSkillStarted(event: SkillStartedEvent): void;
   onBossPhaseChanged(event: BossPhaseChangedEvent): void;
@@ -268,6 +272,8 @@ export class GameNetwork {
   private disposed = false;
   private firing = false;
   private pendingReload = false;
+  /** 本地玩家角色：Boss 的 R 键是导弹技能，守卫的 R 键是换弹。 */
+  private localRole: "boss" | "guard" | "spectator" = "guard";
   /** 已发送加入请求的通道，避免 geckos 重复触发 onConnect 时重复 join */
   private joinedChannel: ClientChannel | null = null;
   /** 触屏/手柄的移动输入，与键盘 WASD 叠加后一起发给服务端 */
@@ -287,6 +293,10 @@ export class GameNetwork {
   private envLogged = false;
   /** 弱网注入与网络遥测（?net= 开启注入，否则只统计） */
   private readonly telemetry = new NetworkTelemetry(readNetConditions());
+  /** 测试模式（?test=1）：允许 T 键自由切换 Boss / 守卫 */
+  private readonly testMode =
+    typeof window !== "undefined" &&
+    new URLSearchParams(window.location.search).get("test") === "1";
   private pingHandle: number | null = null;
   private readonly netDebug: NetDebugHandle = {
     conditions: this.telemetry.conditions,
@@ -555,6 +565,12 @@ export class GameNetwork {
       case "shot_fired":
         this.callbacks.onShot(event);
         break;
+      case "missile_detonated":
+        this.callbacks.onMissileDetonated(event);
+        break;
+      case "boss_stunned":
+        this.callbacks.onBossStunned(event);
+        break;
       case "monster_attack":
         this.callbacks.onMonsterAttack(event);
         break;
@@ -617,6 +633,8 @@ export class GameNetwork {
 
   private deliverSnapshot(event: SnapshotEvent): void {
     if (this.disposed) return;
+    const ownPlayer = event.room.players.find((player) => player.id === this.playerId);
+    if (ownPlayer) this.localRole = ownPlayer.role;
     const own = event.actors.find(
       (actor) => actor.playerId === this.playerId && actor.kind !== "monster",
     );
@@ -700,13 +718,20 @@ export class GameNetwork {
     this.sendShaped(this.channel, event);
   }
 
+  /** 测试模式：请求把本地玩家切换为 Boss / 守卫（服务端仅非生产环境接受）。 */
+  requestDebugRole(role: "boss" | "guard"): void {
+    if (!this.ready || !this.channel || !this.testMode) return;
+    const event: ClientEvent = { type: "debug_set_role", role };
+    this.channel.emit("client_event", JSON.stringify(event), { reliable: true });
+  }
+
   private sendSelectWeapon(weapon: "pistol" | "smg" | "rifle"): void {
     if (!this.ready || !this.channel) return;
     const event: ClientEvent = { type: "select_weapon", weapon };
     this.channel.emit("client_event", JSON.stringify(event));
   }
 
-  private sendSkill(skill: "stomp" | "breath"): void {
+  private sendSkill(skill: "stomp" | "breath" | "missiles"): void {
     if (!this.ready || !this.channel) return;
     const { yaw, pitch } = this.look.current;
     const event: ClientEvent = {
@@ -771,7 +796,8 @@ export class GameNetwork {
     if (event.repeat) return;
     switch (event.code) {
       case "KeyR":
-        this.pendingReload = true;
+        if (this.localRole === "boss") this.sendSkill("missiles");
+        else this.pendingReload = true;
         event.preventDefault();
         break;
       case "Digit1":
@@ -788,6 +814,12 @@ export class GameNetwork {
         break;
       case "KeyF":
         this.sendSkill("breath");
+        break;
+      case "KeyT":
+        if (this.testMode) {
+          this.requestDebugRole(this.localRole === "boss" ? "guard" : "boss");
+          event.preventDefault();
+        }
         break;
       case "KeyE": {
         const target = findInteractable(this.position.current);

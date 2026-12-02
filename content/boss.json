@@ -1,10 +1,10 @@
 {
   "v": 1,
-  "note": "Boss 配置 — 与文档 §2.4 / §7 对齐。baseHp 为 9 人基准（180000 = 每名守卫 20000），随守卫人数按 §2.7 线性缩放；回合开始时锁定。W5-02 依据 tools 平衡模拟重标定：9 守卫机械上界 TTK ≈ 170s，落在 3～6 分钟目标区间。",
+  "note": "Boss 配置 — 与文档 §2.4 / §7 对齐。baseHp 为 9 人基准（360000 = 每名守卫 40000），随守卫人数按 §2.7 线性缩放；回合开始时锁定。机械领主改为背部核心可被绕后命中后，按平衡模拟重标定：9 守卫机械上界 ≈150s，真人局回合约 3～6 分钟。",
   "boss": {
     "id": "godzilla",
-    "name": "卡通哥斯拉",
-    "baseHp": 180000,
+    "name": "机械领主",
+    "baseHp": 360000,
     "moveSpeed": 4.2,
     "scale": 5.5,
     "phases": [
@@ -45,14 +45,26 @@
         "count": 4,
         "splashRadius": 3,
         "directDamage": 60,
+        "speed": 16,
+        "turnRate": 2.4,
+        "lifetimeMs": 7000,
+        "missileRadius": 0.45,
+        "edgeDamageMult": 0.45,
         "interceptable": true,
-        "desc": "3-5 枚弧线追踪，可被射击拦截/诱导撞墙"
+        "desc": "4 枚弧线追踪，可被射击拦截/诱导撞墙"
       }
     ],
     "weakpoints": [
-      { "id": "head",      "damageMult": 2.2 },
-      { "id": "back_core", "damageMult": 3.0, "stunContribution": 1.0 }
+      { "id": "head",      "damageMult": 2.2, "offset": { "x": 0, "y": 4.7, "z": 0.2 },  "radius": 0.85 },
+      { "id": "back_core", "damageMult": 3.0, "stunContribution": 1.0, "offset": { "x": 0, "y": 2.7, "z": -0.9 }, "radius": 0.75 }
     ],
-    "stun": { "threshold": 1200, "durationMs": 6000 }
+    "stun": {
+      "threshold": 1200,
+      "durationMs": 6000,
+      "immunityMs": 12000,
+      "damageTakenMult": 1.35,
+      "decayDelayMs": 1800,
+      "decayPerSec": 220
+    }
   }
 }

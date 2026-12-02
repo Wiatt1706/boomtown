@@ -53,6 +53,17 @@
 | bush.glb | Kenney Nature Kit | plant_bushDetailed.glb | 灌木（备用） |
 | flowers.glb | Kenney Nature Kit | flower_redA.glb | 点缀（备用） |
 
+## Quaternius 骨骼角色（CC0 1.0）
+
+以下两个角色模型来自 Quaternius（https://quaternius.com/），经 Poly Pizza
+（https://poly.pizza/）分发，**CC0 1.0 Universal（公有领域）**，可商用、可修改、无需署名。
+模型自带完整骨骼与内嵌动画；项目内按材质名重新着色并做尺寸归一化。
+
+| 文件 | 原始资源 | 动画 | 用途 |
+|---|---|---|---|
+| guard-cartoon.glb | Quaternius「Man in Long Sleeves」 | Man_Idle / Walk / Run / Jump / Death / Punch / SwordSlash 等 11 段 | 卡通小镇守卫（远端玩家） |
+| boss-robot.glb | Quaternius「Animated Robot」（https://poly.pizza/m/QCm7qe9uNJ） | Robot_Idle / Walking / Running / Jump / Punch / Death 等 12 段 | 卡通机械领主 Boss |
+
 ## 通用说明
 
 - **碰撞不来自模型**：仍以 `packages/world/src/index.ts` 的 `PROP_SOLIDS` /

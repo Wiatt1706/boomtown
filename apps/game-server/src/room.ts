@@ -201,6 +201,50 @@ export class PermanentRoom {
     return this.endRound(nowMs, ROUND_END_REASON.BOSS_DEFEATED, this.bossId);
   }
 
+  /**
+   * 测试模式：把指定玩家切换为 Boss 或守卫。
+   * 只在战斗阶段可用；角色变化通过 round_started 事件驱动 ActorManager 重置全部 Actor。
+   */
+  debugSetRole(playerId: string, role: "boss" | "guard", nowMs: number): boolean {
+    if (this.phase !== ROOM_PHASE.FIGHTING) return false;
+    const seat = this.players.get(playerId);
+    if (!seat || seat.connection !== CONNECTION_STATE.CONNECTED) return false;
+
+    let nextBossId: string;
+    if (role === "boss") {
+      if (this.bossId === playerId) return false;
+      nextBossId = playerId;
+    } else {
+      if (this.bossId !== playerId) return false;
+      const candidate = this.connectedPlayers()
+        .filter((other) => other.id !== playerId)
+        .sort((a, b) => a.joinedAtMs - b.joinedAtMs)[0];
+      if (!candidate) return false;
+      nextBossId = candidate.id;
+    }
+
+    if (this.bossId) this.previousBossId = this.bossId;
+    this.bossId = nextBossId;
+    for (const member of this.players.values()) {
+      member.role = member.id === nextBossId ? ROLE.BOSS : ROLE.GUARD;
+      member.alive = true;
+      member.respawnAtMs = null;
+      member.deathStreak = 0;
+      member.protectedUntilMs = nowMs + ROOM.SPAWN_PROTECTION_MS;
+      member.qualifiesForGap = false;
+      if (member.id === nextBossId) member.lastBossRound = this.round;
+    }
+
+    // 复用 round_started：ActorManager 会按新角色重置位置/血量并清场重新召唤小怪。
+    this.events.push({
+      type: "round_started",
+      round: this.round,
+      bossId: nextBossId,
+      startedAtMs: nowMs,
+    });
+    return true;
+  }
+
   addBossScore(playerId: string, points: number): boolean {
     const seat = this.players.get(playerId);
     if (!seat) return false;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ClientEvent } from "@boomtown/shared";
-import { INPUT_BUTTON } from "@boomtown/shared";
+import { INPUT_BUTTON, PROTOCOL } from "@boomtown/shared";
 import {
   TOWN_SQUARE,
   WORLD_SOLIDS,
@@ -57,11 +57,18 @@ test("Actor 在出生点生成，输入仅由 tick 积分且回执已处理序�
   assert.equal(actors.applyInput(playerId, input(1, { x: 1, z: 0 }), 0), true);
   actors.tick(room.getSnapshot(), 0);
 
-  const actor = actorOf(actors);
-  closeTo(actor.position.x, MOVEMENT.GUARD_SPEED_MPS / 30);
-  closeTo(actor.position.z, 24);
-  closeTo(actor.velocity.x, MOVEMENT.GUARD_SPEED_MPS);
-  assert.equal(actor.sequence, 1);
+  // 首 tick 只加速到加速度上限（60 / 30 = 2 m/s），不会瞬间满速
+  const first = actorOf(actors);
+  const firstTickSpeed = MOVEMENT.GROUND_ACCEL_MPS2 / PROTOCOL.TICK_RATE;
+  closeTo(first.velocity.x, firstTickSpeed);
+  closeTo(first.position.x, firstTickSpeed / PROTOCOL.TICK_RATE);
+  closeTo(first.position.z, 24);
+  assert.equal(first.sequence, 1);
+
+  // 持续按住方向键约 0.2s 后达到最高速度，此后保持稳定
+  for (let tick = 0; tick < 8; tick += 1) actors.tick(room.getSnapshot(), 0);
+  const settled = actorOf(actors);
+  closeTo(settled.velocity.x, MOVEMENT.GUARD_SPEED_MPS, 1e-6);
 });
 
 test("乱序和重复输入不会倒推 Actor，超长对角输入会被归一化", () => {
@@ -73,26 +80,45 @@ test("乱序和重复输入不会倒推 Actor，超长对角输入会被归一�
   assert.equal(actorOf(actors).position.z, 24);
 
   assert.equal(actors.applyInput(playerId, input(11, { x: 10, z: 10 }), 1), true);
-  actors.tick(room.getSnapshot(), 1);
+  for (let tick = 0; tick < 24; tick += 1) {
+    actors.tick(room.getSnapshot(), 1 + tick);
+    actors.applyInput(playerId, input(12 + tick, { x: 10, z: 10 }), 1 + tick);
+  }
   const actor = actorOf(actors);
-  const expectedStep = MOVEMENT.GUARD_SPEED_MPS / 30 / Math.sqrt(2);
-  closeTo(actor.position.x, MOVEMENT.GUARD_SPEED_MPS / 30 + expectedStep);
-  closeTo(actor.position.z, 24 + expectedStep);
-  closeTo(Math.hypot(actor.velocity.x, actor.velocity.z), MOVEMENT.GUARD_SPEED_MPS);
+  // 超长对角输入被归一化：两轴速度趋于相等，且总速度不超过最高速度
+  assert.ok(
+    Math.abs(actor.velocity.x - actor.velocity.z) < 0.05,
+    `对角归一化失败：vx=${actor.velocity.x} vz=${actor.velocity.z}`,
+  );
+  closeTo(
+    Math.hypot(actor.velocity.x, actor.velocity.z),
+    MOVEMENT.GUARD_SPEED_MPS,
+    0.01,
+  );
 });
 
 test("Shift 仅提高守卫速度，输入超时后立即停止", () => {
   const { room, actors, playerId } = setup();
   actors.applyInput(playerId, input(1, { x: 1, z: 0 }, INPUT_BUTTON.SPRINT), 0);
   actors.tick(room.getSnapshot(), 0);
+  // 首 tick 受加速度限制，尚未到冲刺速度
   closeTo(
-    actorOf(actors).position.x,
-    (MOVEMENT.GUARD_SPEED_MPS * MOVEMENT.SPRINT_MULTIPLIER) / 30,
+    actorOf(actors).velocity.x,
+    MOVEMENT.GROUND_ACCEL_MPS2 / PROTOCOL.TICK_RATE,
   );
 
+  // 持续按住 Shift 约 0.35s 后达到冲刺最高速
+  for (let tick = 0; tick < 10; tick += 1) actors.tick(room.getSnapshot(), 0);
+  closeTo(
+    actorOf(actors).velocity.x,
+    MOVEMENT.GUARD_SPEED_MPS * MOVEMENT.SPRINT_MULTIPLIER,
+    1e-6,
+  );
+
+  const before = { ...actorOf(actors).position };
   actors.tick(room.getSnapshot(), MOVEMENT.INPUT_TIMEOUT_MS + 1);
   const stopped = actorOf(actors);
-  closeTo(stopped.position.x, (MOVEMENT.GUARD_SPEED_MPS * MOVEMENT.SPRINT_MULTIPLIER) / 30);
+  closeTo(stopped.position.x, before.x);
   assert.deepEqual(stopped.velocity, { x: 0, y: 0, z: 0 });
 });
 
@@ -100,12 +126,21 @@ test("地图边界与建筑碰撞由服务端阻止", () => {
   const { room, actors, playerId } = setup();
   let sequence = 0;
   // 先向西走到 x=-14 的空旷车道，绕开中央喷泉，再向北直到地图边界
+  // 用冲刺走位：测试覆盖边界钳制，不把「基础移速」写死在帧数里
   for (let frame = 0; frame < 70; frame += 1) {
-    actors.applyInput(playerId, input(++sequence, { x: -1, z: 0 }), frame * 34);
+    actors.applyInput(
+      playerId,
+      input(++sequence, { x: -1, z: 0 }, INPUT_BUTTON.SPRINT),
+      frame * 34,
+    );
     actors.tick(room.getSnapshot(), frame * 34);
   }
   for (let frame = 70; frame < 620; frame += 1) {
-    actors.applyInput(playerId, input(++sequence, { x: 0, z: -1 }), frame * 34);
+    actors.applyInput(
+      playerId,
+      input(++sequence, { x: 0, z: -1 }, INPUT_BUTTON.SPRINT),
+      frame * 34,
+    );
     actors.tick(room.getSnapshot(), frame * 34);
   }
   const atBoundary = actorOf(actors);
@@ -119,23 +154,27 @@ test("门口可以走进室内，门侧墙段仍然阻挡", () => {
   const step = (move: { x: number; z: number }, frames: number, from: number) => {
     let frame = from;
     for (let index = 0; index < frames; index += 1, frame += 1) {
-      actors.applyInput(walker, input(frame + 1, move), frame * 34);
+      actors.applyInput(
+        walker,
+        input(frame + 1, move, INPUT_BUTTON.SPRINT),
+        frame * 34,
+      );
       actors.tick(room.getSnapshot(), frame * 34);
     }
     return frame;
   };
 
   // spawn(0,24) → 西行到 x≈-22 → 北行到 z=-19（门洞北侧墙面前）
-  let frame = step({ x: -1, z: 0 }, 110, 0);
-  frame = step({ x: 0, z: -1 }, 215, frame);
-  frame = step({ x: -1, z: 0 }, 60, frame);
+  let frame = step({ x: -1, z: 0 }, 105, 0);
+  frame = step({ x: 0, z: -1 }, 205, frame);
+  frame = step({ x: -1, z: 0 }, 58, frame);
   const atWall = actorOf(actors, walker).position;
   assert.ok(atWall.x >= -33.5 && atWall.x <= -33.2, `应贴住面包店东墙，x=${atWall.x}`);
 
   // 退开一点，沿墙走到门洞中心 z=-14，再向西——应穿门进入室内
   frame = step({ x: 1, z: 0 }, 6, frame);
-  frame = step({ x: 0, z: 1 }, 25, frame);
-  frame = step({ x: -1, z: 0 }, 70, frame);
+  frame = step({ x: 0, z: 1 }, 24, frame);
+  frame = step({ x: -1, z: 0 }, 68, frame);
   const inside = actorOf(actors, walker).position;
   assert.ok(inside.x < -40, `应从门口进入室内，x=${inside.x}`);
   assert.ok(inside.x > -45.9, `不应穿过室内西墙，x=${inside.x}`);
@@ -183,7 +222,10 @@ test("断线冻结并保留位置，重连后从序列 1 继续输入", () => {
   assert.equal(actors.applyInput(playerId, input(1, { x: 0, z: 1 }), 100), true);
   actors.tick(room.getSnapshot(), 100);
   assert.equal(actorOf(actors).position.x, beforeDisconnect.x);
-  closeTo(actorOf(actors).position.z, beforeDisconnect.z + MOVEMENT.GUARD_SPEED_MPS / 30);
+  closeTo(
+    actorOf(actors).position.z,
+    beforeDisconnect.z + MOVEMENT.GROUND_ACCEL_MPS2 / PROTOCOL.TICK_RATE / PROTOCOL.TICK_RATE,
+  );
 
   room.leave(playerId, 200);
   actors.sync(room.getSnapshot(), room.drainEvents());
@@ -340,7 +382,7 @@ function walkTo(
   startMs: number,
 ): number {
   let now = startMs;
-  for (let frame = 0; frame < 400; frame += 1) {
+  for (let frame = 0; frame < 900; frame += 1) {
     const position = actorOf(actors, playerId).position;
     const dx = target.x - position.x;
     const dz = target.z - position.z;
@@ -348,7 +390,11 @@ function walkTo(
     if (distance <= 1) return now;
     actors.applyInput(
       playerId,
-      input(++sequenceCounter, { x: dx / distance, z: dz / distance }),
+      input(
+        ++sequenceCounter,
+        { x: dx / distance, z: dz / distance },
+        INPUT_BUTTON.SPRINT,
+      ),
       now,
     );
     actors.tick(room.getSnapshot(), now);
@@ -585,6 +631,188 @@ test("Boss 跨过 60% 与 30% 血量时由服务端切换阶段并缩短前摇",
     started.windupEndsAtMs - started.startedAtMs,
     Math.round(DEFAULT_COMBAT.stomp.windupMs * 0.85),
   );
+});
+
+test("弹匣打空后服务端自动换弹，备弹耗尽后保持空仓", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    weapons: {
+      ...DEFAULT_COMBAT.weapons,
+      pistol: {
+        ...DEFAULT_COMBAT.weapons.pistol!,
+        magSize: 2,
+        reserve: 1,
+        reloadMs: 1_000,
+        rpm: 60_000,
+      },
+    },
+  };
+  const { room, actors } = createFightWithGuards(["a", "b"], config);
+  let now = 10_000;
+  let sequence = 0;
+  const fireOnce = () => {
+    actors.applyInput("b", input(++sequence, { x: 0, z: 0 }, INPUT_BUTTON.FIRE), now);
+    actors.tick(room.getSnapshot(), now);
+    now += 200;
+  };
+
+  fireOnce();
+  assert.equal(actorOf(actors, "b").magazine, 1);
+  assert.equal(actorOf(actors, "b").reloadingUntilMs, 0);
+
+  // 第二发打空弹匣：同一 tick 内自动开始换弹
+  fireOnce();
+  const emptied = actorOf(actors, "b");
+  assert.equal(emptied.magazine, 0);
+  assert.equal(emptied.reloadingUntilMs, 11_200);
+
+  // 换弹完成：只补进剩余的 1 发备弹
+  actors.tick(room.getSnapshot(), 11_200);
+  const reloaded = actorOf(actors, "b");
+  assert.equal(reloaded.magazine, 1);
+  assert.equal(reloaded.reserve, 0);
+  assert.equal(reloaded.reloadingUntilMs, 0);
+
+  // 备弹为 0 时打空不再自动换弹，保持空仓
+  now = 11_400;
+  fireOnce();
+  const dry = actorOf(actors, "b");
+  assert.equal(dry.magazine, 0);
+  assert.equal(dry.reserve, 0);
+  assert.equal(dry.reloadingUntilMs, 0);
+});
+
+const MISSILE_EVENT: Extract<ClientEvent, { type: "skill" }> = {
+  type: "skill",
+  skill: "missiles",
+  clientTimeMs: 0,
+  aim: { x: 0, y: 0, z: -1 },
+};
+
+test("Boss 导弹进入快照，可被守卫子弹拦截", () => {
+  const { room, actors } = createFight();
+  const started = actors.applySkill("a", MISSILE_EVENT, room.getSnapshot(), 11_000);
+  assert.ok(started && started.type === "skill_started");
+  assert.equal(started.skill, "missiles");
+  const missiles = actors.getMissiles();
+  assert.equal(missiles.length, 4);
+
+  // 瞄准离守卫最近的一枚，确保弹道上没有 Boss 躯体/建筑先挡住
+  const guard = actorOf(actors, "b");
+  const eyeY = guard.position.y + 1.55;
+  const target = [...missiles].sort(
+    (left, right) =>
+      Math.hypot(left.position.x - guard.position.x, left.position.z - guard.position.z) -
+      Math.hypot(right.position.x - guard.position.x, right.position.z - guard.position.z),
+  )[0]!;
+  const dx = target.position.x - guard.position.x;
+  const dy = target.position.y - eyeY;
+  const dz = target.position.z - guard.position.z;
+  const horizontal = Math.hypot(dx, dz);
+  actors.applyInput(
+    "b",
+    {
+      ...input(1, { x: 0, z: 0 }, INPUT_BUTTON.FIRE),
+      yaw: Math.atan2(-dx, -dz),
+      pitch: Math.atan2(dy, horizontal),
+    },
+    11_000,
+  );
+  const outcome = actors.tick(room.getSnapshot(), 11_000);
+  const shot = outcome.events.find((event) => event.type === "shot_fired");
+  assert.ok(shot && shot.type === "shot_fired");
+  assert.equal(shot.hitZone, "missile");
+  assert.equal(shot.damage, 0);
+  assert.equal(actors.getMissiles().length, 3);
+  const boom = outcome.events.find((event) => event.type === "missile_detonated");
+  assert.ok(boom && boom.type === "missile_detonated");
+  assert.equal(boom.intercepted, true);
+});
+
+test("命中 Boss 头部按倍率结算，弱点硬直值满后进入硬直并封锁技能", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    weapons: {
+      ...DEFAULT_COMBAT.weapons,
+      pistol: { ...DEFAULT_COMBAT.weapons.pistol!, damage: 100, rpm: 60_000 },
+    },
+    // 测试只验证硬直管线：把头部临时设为硬直部位
+    weakpoints: DEFAULT_COMBAT.weakpoints.map((weakpoint) =>
+      weakpoint.id === "head" ? { ...weakpoint, stunContribution: 1 } : weakpoint,
+    ),
+    stun: { ...DEFAULT_COMBAT.stun, threshold: 100, durationMs: 6_000 },
+  };
+  const { room, actors } = createFight(config);
+  const boss = actorOf(actors, "a");
+  const guard = actorOf(actors, "b");
+  // 头部弱点位置从配置推导，避免模型/数值调整后测试与实现脱节
+  const headWeak = config.weakpoints.find((weakpoint) => weakpoint.id === "head")!;
+  const forwardX = -Math.sin(boss.yaw);
+  const forwardZ = -Math.cos(boss.yaw);
+  const rightX = Math.cos(boss.yaw);
+  const rightZ = -Math.sin(boss.yaw);
+  const headX = boss.position.x + rightX * headWeak.offset.x + forwardX * headWeak.offset.z;
+  const headY = boss.position.y + headWeak.offset.y;
+  const headZ = boss.position.z + rightZ * headWeak.offset.x + forwardZ * headWeak.offset.z;
+  const eyeY = guard.position.y + 1.55;
+  const dy = headY - eyeY;
+  const dx = headX - guard.position.x;
+  const dz = headZ - guard.position.z;
+  const before = boss.hp;
+
+  actors.applyInput(
+    "b",
+    {
+      ...input(1, { x: 0, z: 0 }, INPUT_BUTTON.FIRE),
+      yaw: Math.atan2(-dx, -dz),
+      pitch: Math.atan2(dy, Math.hypot(dx, dz)),
+    },
+    11_000,
+  );
+  const outcome = actors.tick(room.getSnapshot(), 11_000);
+  const shot = outcome.events.find((event) => event.type === "shot_fired");
+  assert.ok(shot && shot.type === "shot_fired");
+  assert.equal(shot.hitZone, "head");
+  assert.equal(shot.damage, 220);
+  assert.equal(actorOf(actors, "a").hp, before - 220);
+
+  const stunned = outcome.events.find((event) => event.type === "boss_stunned");
+  assert.ok(stunned && stunned.type === "boss_stunned");
+  assert.equal(actorOf(actors, "a").stunnedUntilMs, 17_000);
+  // 硬直期间技能被服务端拒绝
+  assert.equal(
+    actors.applySkill("a", STOMP_EVENT, room.getSnapshot(), 12_000),
+    null,
+  );
+});
+
+test("Boss 进入召唤阶段会补充小怪，且总数不超过 14", () => {
+  const config: CombatConfig = {
+    ...DEFAULT_COMBAT,
+    bossHp: 9_000,
+    weapons: {
+      ...DEFAULT_COMBAT.weapons,
+      pistol: { ...DEFAULT_COMBAT.weapons.pistol!, damage: 600, rpm: 60_000 },
+    },
+  };
+  const { room, actors } = createFight(config);
+  const before = actors
+    .getSnapshot()
+    .filter((actor) => actor.kind === "monster").length;
+
+  actors.applyInput("b", input(1, { x: 0, z: 0 }, INPUT_BUTTON.FIRE), 11_000);
+  const outcome = actors.tick(room.getSnapshot(), 11_000);
+  const phaseEvent = outcome.events.find(
+    (event) => event.type === "boss_phase_changed",
+  );
+  assert.ok(phaseEvent && phaseEvent.type === "boss_phase_changed");
+  assert.equal(phaseEvent.phase, 2);
+
+  const after = actors
+    .getSnapshot()
+    .filter((actor) => actor.kind === "monster").length;
+  assert.equal(after, Math.min(14, before + 2));
+  assert.ok(actorOf(actors, "monster:summon:2:0").hp > 0);
 });
 
 test("同一时间只允许一个技能前摇，冷却期间拒绝再次施放", () => {

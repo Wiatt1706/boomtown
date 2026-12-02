@@ -15,6 +15,7 @@ import { useEffect, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { PROP_SOLIDS } from "@boomtown/world";
+import { WIND_UNIFORM, createRng } from "./procedural";
 
 /** 单条模型登记项。 */
 export interface ModelEntry {
@@ -150,8 +151,108 @@ function reportBoundsMismatch(kind: string, entry: ModelEntry, object: THREE.Obj
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* 植被风摆 + 单株差异                                                 */
+/* ------------------------------------------------------------------ */
+
+/** 需要风摆的植物类道具：只改这些 kind 的材质，建筑/道具完全不受影响。 */
+const SWAY_KINDS = new Set(["tree", "bush", "flowers", "planter", "flowerbox"]);
+
+/** 材质是跨实例共享的，只注入一次，避免重复编译 shader。 */
+const swayedMaterials = new WeakSet<THREE.Material>();
+
+/**
+ * 在顶点着色器里按「离地高度」做两级正弦摆动。
+ * 相位取自模型世界坐标，所以每棵树的角度/位置不同，摆动也不同步；
+ * 对 CPU 零开销，也不增加 draw call。
+ */
+function applyFoliageSway(mesh: THREE.Mesh): void {
+  // 摆动依赖模型世界坐标，不能被 StaticBatcher 合并（合并后相位/高度都会失真）
+  mesh.userData.noMerge = true;
+  mesh.geometry.computeBoundingBox();
+  const box = mesh.geometry.boundingBox;
+  const height = box ? box.max.y - box.min.y : 2;
+  const base = (box?.min.y ?? 0) + height * 0.45;
+  const amplitude = height * 0.02;
+  const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  for (const material of materials) {
+    if (swayedMaterials.has(material)) continue;
+    swayedMaterials.add(material);
+    const previous = material.onBeforeCompile?.bind(material);
+    material.onBeforeCompile = (shader, renderer) => {
+      previous?.(shader, renderer);
+      shader.uniforms.uWindTime = WIND_UNIFORM;
+      shader.uniforms.uSwayBase = { value: base };
+      shader.uniforms.uSwayAmp = { value: amplitude };
+      shader.vertexShader = shader.vertexShader
+        .replace(
+          "#include <common>",
+          "#include <common>\nuniform float uWindTime;\nuniform float uSwayBase;\nuniform float uSwayAmp;",
+        )
+        .replace(
+          "#include <begin_vertex>",
+          `#include <begin_vertex>
+          vec4 swayOrigin = modelMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float swayPhase = uWindTime * 1.25 + swayOrigin.x * 0.21 + swayOrigin.z * 0.17;
+          float swayMask = smoothstep(uSwayBase, uSwayBase + 1.2, transformed.y);
+          float swayBend = swayMask * swayMask * uSwayAmp;
+          float swayGust = sin(swayPhase) * 0.65 + sin(swayPhase * 2.13 + 1.3) * 0.35;
+          transformed.x += swayGust * swayBend;
+          transformed.z += cos(swayPhase * 0.77) * swayBend * 0.55;
+          `,
+        );
+    };
+    material.customProgramCacheKey = () => "foliage-sway-v1";
+    material.needsUpdate = true;
+  }
+}
+
+/**
+ * 单株差异：同一种树也给出不同的朝向、轻微倾斜与尺寸。
+ * 用 variant（道具序号）做种子，刷新后保持一致，不会随机跳变。
+ */
+function applyVariation(kind: string, root: THREE.Group, variant: number): void {
+  if (!SWAY_KINDS.has(kind)) return;
+  const seed =
+    Array.from(kind).reduce((hash, char) => hash * 31 + char.charCodeAt(0), 7) +
+    variant * 977;
+  const random = createRng(seed);
+  root.rotation.y += (random() - 0.5) * Math.PI * 1.5;
+  root.rotation.x = (random() - 0.5) * 0.07;
+  root.rotation.z = (random() - 0.5) * 0.07;
+  root.scale.multiplyScalar(0.86 + random() * 0.3);
+
+  // 叶冠轻微色相/明度偏移：同一棵树模型也能长成不同的绿
+  const leafTint = (random() - 0.5) * 0.05;
+  const leafLight = (random() - 0.5) * 0.12;
+  root.traverse((node) => {
+    const mesh = node as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (/crown|sway|leaf|flower/i.test(mesh.name)) {
+      const tint = new THREE.Color().setHSL(
+        0.27 + leafTint,
+        0.32,
+        0.84 + leafLight,
+      );
+      const source = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      const tinted = source.map((material) => {
+        const clone = material.clone() as THREE.MeshStandardMaterial;
+        if (clone.color) clone.color.multiply(tint);
+        return clone;
+      });
+      mesh.material = Array.isArray(mesh.material) ? tinted : tinted[0]!;
+    }
+    applyFoliageSway(mesh);
+  });
+}
+
 /** 把共享的原始场景克隆成一份可独立摆放的实例（几何/材质仍共享，不额外占显存）。 */
-function instantiate(kind: string, source: THREE.Object3D, entry: ModelEntry): THREE.Group {
+function instantiate(
+  kind: string,
+  source: THREE.Object3D,
+  entry: ModelEntry,
+  variant: number,
+): THREE.Group {
   const root = new THREE.Group();
   const model = source.clone(true);
   model.position.y += entry.yOffset ?? 0;
@@ -167,6 +268,7 @@ function instantiate(kind: string, source: THREE.Object3D, entry: ModelEntry): T
   root.rotation.y = THREE.MathUtils.degToRad(entry.yawDeg ?? 0);
   const scale = entry.scale ?? 1;
   if (scale !== 1) root.scale.setScalar(scale);
+  applyVariation(kind, root, variant);
   if (DIAG_BOUNDS) {
     root.updateWorldMatrix(true, true);
     reportBoundsMismatch(kind, entry, root);
@@ -179,10 +281,25 @@ function instantiate(kind: string, source: THREE.Object3D, entry: ModelEntry): T
 /* ------------------------------------------------------------------ */
 
 /**
- * 取某个 prop kind 的真实模型实例。
- * 返回 null 表示「没有登记 / 还没加载完 / 加载失败」——调用方渲染程序化几何。
+ * 预加载清单里登记的全部模型（外加调用方指定的额外文件），
+ * 全部 settle（成功/失败）后 resolve。
+ *
+ * 静态合批依赖它：必须先让所有 GLB 落到场景里，再合并几何；
+ * 否则合并了程序化占位、模型后到就会叠出两份。
  */
-export function usePropModel(kind: string): THREE.Object3D | null {
+export async function preloadAllModels(extraFiles: readonly string[] = []): Promise<void> {
+  const manifest = await loadManifest();
+  const files = new Set<string>();
+  for (const entry of Object.values(manifest.props)) files.add(entry.file);
+  for (const file of extraFiles) if (file) files.add(file);
+  await Promise.all(Array.from(files, (file) => loadScene(file)));
+}
+
+/** 取某个 prop kind 的真实模型实例。
+ * 返回 null 表示「没有登记 / 还没加载完 / 加载失败」——调用方渲染程序化几何。
+ * variant 是道具序号，用来给同一模型不同的朝向/尺寸/风摆相位。
+ */
+export function usePropModel(kind: string, variant = 0): THREE.Object3D | null {
   const [model, setModel] = useState<THREE.Object3D | null>(null);
 
   useEffect(() => {
@@ -193,13 +310,13 @@ export function usePropModel(kind: string): THREE.Object3D | null {
       if (!entry) return;
       void loadScene(entry.file).then((scene) => {
         if (cancelled || !scene) return;
-        setModel(instantiate(kind, scene, entry));
+        setModel(instantiate(kind, scene, entry, variant));
       });
     });
     return () => {
       cancelled = true;
     };
-  }, [kind]);
+  }, [kind, variant]);
 
   return model;
 }

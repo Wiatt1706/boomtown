@@ -633,6 +633,11 @@ export const WORLD_WALKABLES: CollisionBox[] = WORLD_COLLIDABLES.filter((b) => b
  * 检测给定点 (x, z) + 期望高度 y 附近是否有可站立的顶面。
  * 返回最高的合适顶面 Y 值，或 null 表示没有合适平面。
  * 跳跃落地时调用此函数决定角色能"站到"哪个物体上。
+ *
+ * 注意：这里遍历全部碰撞体（而不只是 walkable=true 的子集）。
+ * 水平碰撞允许脚底在顶面 12cm 内时进入其 footprint，若落地只看 walkable，
+ * 角色会掉进自行车/垃圾桶/喷泉这类不可站立道具内部被卡死。任何实心顶面
+ * 都应该能"踩住"，才能保证「能跳上去的地方就不会卡进去」。
  */
 export function findStandableTopY(
   x: number,
@@ -643,7 +648,7 @@ export function findStandableTopY(
   maxAllowedY: number,
 ): number | null {
   let best: number | null = null;
-  for (const box of WORLD_WALKABLES) {
+  for (const box of WORLD_COLLIDABLES) {
     if (
       x >= box.minX && x <= box.maxX &&
       z >= box.minZ && z <= box.maxZ &&

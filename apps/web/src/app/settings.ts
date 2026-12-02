@@ -29,6 +29,8 @@ export interface QualityPreset {
   dprMin: number;
   dprMax: number;
   shadows: boolean;
+  /** 阴影贴图边长：中/低档降低分辨率，阴影 pass 的填充开销随之下降 */
+  shadowMapSize: number;
   bloom: boolean;
   ssao: boolean;
   /** 渲染像素预算（百万像素），限制 4K / 高 DPR 屏幕的缓冲面积 */
@@ -44,6 +46,7 @@ export const QUALITY_PRESETS: Record<QualityTier, QualityPreset> = {
     dprMin: 0.7,
     dprMax: 1.0,
     shadows: false,
+    shadowMapSize: 512,
     bloom: false,
     ssao: false,
     pixelBudget: 1.5,
@@ -54,6 +57,7 @@ export const QUALITY_PRESETS: Record<QualityTier, QualityPreset> = {
     dprMin: 0.85,
     dprMax: 1.4,
     shadows: true,
+    shadowMapSize: 1024,
     bloom: false,
     ssao: false,
     pixelBudget: 4.2,
@@ -64,6 +68,7 @@ export const QUALITY_PRESETS: Record<QualityTier, QualityPreset> = {
     dprMin: 1.0,
     dprMax: 1.6,
     shadows: true,
+    shadowMapSize: 2048,
     bloom: true,
     ssao: true,
     pixelBudget: 6.0,

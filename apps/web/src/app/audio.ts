@@ -312,6 +312,33 @@ class GameAudio {
     this.tone(95, 0.1, "sine", 0.07, 55);
   }
 
+  /** 命中场景：按材质给出不同的冲击声（短促、低增益，连射时不糊） */
+  impact(surface: string, strength = 1): void {
+    const gain = Math.max(0, Math.min(1, strength));
+    if (gain <= 0.02) return;
+    switch (surface) {
+      case "metal":
+        this.tone(1900, 0.045, "sine", 0.05 * gain, 820);
+        this.noise(0.03, 0.04 * gain, "bandpass", 3200, 1.7);
+        break;
+      case "wood":
+        this.tone(420, 0.045, "triangle", 0.05 * gain, 240);
+        this.noise(0.04, 0.045 * gain, "bandpass", 950, 1.1);
+        break;
+      case "grass":
+        this.noise(0.05, 0.035 * gain, "lowpass", 520, 0.7);
+        break;
+      case "fabric":
+        this.noise(0.04, 0.03 * gain, "lowpass", 640, 0.8);
+        break;
+      default:
+        // concrete / stone / plastic：闷响 + 细碎尘土
+        this.tone(220, 0.04, "square", 0.035 * gain, 150);
+        this.noise(0.05, 0.05 * gain, "lowpass", 980, 0.8);
+        break;
+    }
+  }
+
   /** 被小怪近战命中：闷响 + 短促撕裂噪声，和开枪命中区分开 */
   hurt(): void {
     this.tone(120, 0.16, "sawtooth", 0.16, 58);

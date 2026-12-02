@@ -18,6 +18,13 @@ export interface Connection {
 }
 
 /**
+ * 测试指令开关：本地开发默认开放，生产环境必须显式设置 BOOMTOWN_TEST=1 才开放。
+ * 角色切换等调试能力只用于联调，不进入正式对局逻辑。
+ */
+const TEST_MODE_ENABLED =
+  process.env.BOOMTOWN_TEST === "1" || process.env.NODE_ENV !== "production";
+
+/**
  * 把 geckos.io channel 和房间席位关联起来。
  * 匿名会话以服务端签发的 reconnectToken 恢复身份；sessionToken 只标识登录会话。
  */
@@ -182,6 +189,18 @@ export class Dispatcher {
           broadcast.push(...this.room.drainEvents());
         }
         break;
+      case "debug_set_role": {
+        if (!TEST_MODE_ENABLED) {
+          replies.push(this.error("forbidden", "test mode disabled"));
+          break;
+        }
+        if (this.room.debugSetRole(connection.playerId, event.role, nowMs)) {
+          broadcast.push(...this.room.drainEvents());
+        } else {
+          replies.push(this.error("forbidden", "role switch unavailable"));
+        }
+        break;
+      }
       case "join":
         break; // join 在 handleJoin 层处理，这里不应再收到
     }

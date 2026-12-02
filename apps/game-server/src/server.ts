@@ -1,7 +1,7 @@
 import geckos from "@geckos.io/server";
 import type { GeckosServer, ServerChannel } from "@geckos.io/server";
 import { PROTOCOL } from "@boomtown/shared";
-import type { ServerEvent } from "@boomtown/shared";
+import type { ActorSnapshot, ServerEvent } from "@boomtown/shared";
 import { PermanentRoom } from "./room.js";
 import { ConnectionManager, Dispatcher } from "./connection-manager.js";
 import { ActorManager } from "./actor-manager.js";
@@ -15,6 +15,32 @@ export interface ChannelLike {
   close(): Promise<void>;
   onDisconnect(cb: (state: string) => void): void;
   join(roomId: string): void;
+}
+
+/**
+ * 快照量化（只作用于传输层，不影响服务端模拟精度）：
+ * 位置/速度保留 1cm、朝向保留 0.001rad。15Hz 高频字段的字符串长度
+ * 从十几位小数降到 3~5 位，单帧 JSON 体积约减少两成。
+ */
+const quantize = (value: number, scale: number): number =>
+  Math.round(value * scale) / scale;
+
+function quantizeActors(actors: ActorSnapshot[]): ActorSnapshot[] {
+  return actors.map((actor) => ({
+    ...actor,
+    position: {
+      x: quantize(actor.position.x, 100),
+      y: quantize(actor.position.y, 100),
+      z: quantize(actor.position.z, 100),
+    },
+    velocity: {
+      x: quantize(actor.velocity.x, 100),
+      y: quantize(actor.velocity.y, 100),
+      z: quantize(actor.velocity.z, 100),
+    },
+    yaw: quantize(actor.yaw, 1000),
+    pitch: quantize(actor.pitch, 1000),
+  }));
 }
 
 /**
@@ -64,8 +90,22 @@ export class GameServer {
   start(): void {
     const tickIntervalMs = 1000 / PROTOCOL.TICK_RATE;
     const snapshotIntervalMs = 1000 / PROTOCOL.SNAPSHOT_RATE;
+    // 单次最多补跑 4 tick：CPU 抖动时追上墙钟，又不会因为长时间挂起而爆发式补帧。
+    const maxCatchUpMs = tickIntervalMs * 4;
+    let lastAtMs = this.now();
+    let accumulatorMs = 0;
 
-    this.tickHandle = setInterval(() => this.tickNow(), tickIntervalMs);
+    this.tickHandle = setInterval(() => {
+      const nowMs = this.now();
+      accumulatorMs = Math.min(accumulatorMs + (nowMs - lastAtMs), maxCatchUpMs);
+      lastAtMs = nowMs;
+      // 固定步长补跑：setInterval 被拖慢（CPU 忙/宿主卡顿）时，模拟速度仍等于真实时间。
+      // 否则服务端移动比客户端预测慢，松键校正会把角色往回拽。
+      while (accumulatorMs >= tickIntervalMs) {
+        this.tickNow();
+        accumulatorMs -= tickIntervalMs;
+      }
+    }, tickIntervalMs);
     this.snapshotHandle = setInterval(() => this.broadcastSnapshot(), snapshotIntervalMs);
   }
 
@@ -149,7 +189,15 @@ export class GameServer {
       serverTimeMs: this.now(),
       tick: this.tick,
       room: this.room.getSnapshot(),
-      actors: this.actors.getSnapshot(),
+      actors: quantizeActors(this.actors.getSnapshot()),
+      missiles: this.actors.getMissiles().map((missile) => ({
+        id: missile.id,
+        position: {
+          x: quantize(missile.position.x, 100),
+          y: quantize(missile.position.y, 100),
+          z: quantize(missile.position.z, 100),
+        },
+      })),
     };
     this.connections.broadcast(event);
   }

@@ -1,10 +1,10 @@
 # 当前状态
 
 ```yaml
-updated: 2026-12-02
-phase: W12-01 场景道具 GLB 资产管线已实现并在真实客户端联调通过（未接真实素材）
-next_id: W12-02
-gate: test 55/55 · typecheck ok · 模型管线客户端联调通过 · 弱网 150ms/5% 已过（200ms 与 15Hz 节奏补测待空闲机器）
+updated: 2026-12-03
+phase: W12-09 Boss 专业镜头跟随与动态模糊已实现
+next_id: W12-10
+gate: test 65/65 · typecheck ok · 浏览器 60fps / calls 418 / errors 0 · 转向模糊实机截图通过
 blocked: none
 ```
 
@@ -44,17 +44,31 @@ blocked: none
 
 - **W12-01 场景道具模型资产管线（2026-12-02）**：新增 [`apps/web/public/models/manifest.json`](../apps/web/public/models/manifest.json)（`kind → { file, scale, yawDeg, yOffset, shadows }`）与 [`apps/web/src/app/assets.ts`](../apps/web/src/app/assets.ts)：清单运行时拉取、`three` 自带 `GLTFLoader` 加载（不新增依赖）、同文件共享缓存、克隆实例化（缩放/朝向/阴影）、失败静默回退；`PropMesh` 命中清单渲染 GLB，否则走原 `ProceduralProp`，零资产时画面与接入前等价。开发期用 `PROP_SOLIDS`（`packages/world` 新导出）比对模型包围盒与碰撞盒并告警，碰撞数据仍由服务端权威。已用临时测试 GLB 在真实客户端跑通全链路（控制台打出 `fountain 模型 0.84×0.95×0.84m / 碰撞 4.60×1.20×4.60m`），测试资产已删、`props` 保持为空。见 [`docs/acceptance/2026-12-02-model-asset-pipeline.md`](./acceptance/2026-12-02-model-asset-pipeline.md)。
 
+- **W12-09 Boss 镜头跟随与动态模糊（2026-12-03）**：① 镜头轨道偏航改 18/s 平滑，快速转身时相机围绕 Boss 的角度略慢于鼠标，不再硬甩；② 移动时镜头距离 +1.2m、FOV +3°（指数插值），强化巨兽位移体量；③ 新增 Boss 专属动态模糊：`ShaderPass` 7 采样屏幕空间方向模糊，方向/强度由镜头角速度逐帧驱动，静止时整 pass 关闭；medium/high 档启用，low 档关闭。④ medium 档仅在 Boss 视角创建 composer，守卫视角保持直接渲染，避免常驻后处理开销。实机验证：转向帧出现方向性拖影、静止帧恢复锐利，60fps / calls 418 / 0 shader 错误。
+
+- **W12-08 Boss 可见性修复与测试模式（2026-12-03）**：① 定位并修复 Boss「永远不可见」的根因——`BossAvatar` 外层容器写死 `visible={false}`，运行时代码只打开了子节点；移除后 T-Rex 在正式对局与第三人称视角正常出现（`?stats=1` 下 60fps / calls 365 / tris 415k / errors 0）。② Boss 材质新增「积木砖缝」：用蒙皮前的绑定空间 `position` 生成约 0.5m 砖格，逐格 ±9% 亮度差 + 边缘 12% 暗缝，动画时纹理随网格变形；flatShading + 玩具配色叠加后形成积木恐龙质感。③ 守卫恢复投影（单材质后阴影 draw call 仅 9 次）。④ 新增测试模式 `?test=1`：底部面板或 T 键在 Boss/守卫间自由切换；服务端新增 `debug_set_role`，仅在非生产环境接受，切换后经 `round_started` 重置 Actor 与怪物，至少 2 名玩家进入 FIGHTING 后可用。已实机验证：面板切成 Boss → 第三人称绿色 T-Rex + 巨兽面板；切回守卫 → 第一人称手枪视图；两端 console 0 error。
+
+- **W12-07 骨骼角色与植被质感（2026-12-03）**：① 守卫改用 Quaternius 卡通小镇人物 GLB（CC0，11 段骨骼动画），9 套配色；材质分组烘焙进顶点色，draw call 45→9；按速度/离地/死亡/复活切换 Idle/Walk/Run/Jump/Death，动画时间随移速缩放。② Boss 改用 Quaternius T-Rex GLB，flatShading + 玩具塑料配色，按技能事件触发 Attack，死亡/跳跃/移动全骨骼驱动；旧程序化 Boss 仅作加载后备；背部弱点独立发光体随 Boss 位姿；本地 Boss 朝向做 18/s 平滑，巨兽转身有重量。③ Boss 第三人称相机专业化：越肩偏移 1.15m、俯仰自适应高度、遮挡时 34/s 即时收镜/解除后 11/s 拉回、FOV +6、低频步态起伏与侧倾；移动速度由预测位移反推驱动 Walk/Run。④ 植被重做（`scene/vegetation.tsx`）：3800 簇 6 叶低面数草 + 三种野花（雏菊/罂粟/薰衣草）全部 InstancedMesh；顶点着色器两级风摆（世界坐标相位）+ 相机距离平滑 LOD。⑤ 地表 `createTerrainMaterial` 增加大尺度草场色差、枯草斑块、两层高频噪声 + 256px 细节贴图（150 次重复），消除大色块塑料感。⑥ 树木/灌木按道具序号获得不同朝向/倾斜/尺寸/叶冠色相，叶冠材质注入世界坐标风摆且禁止 StaticBatcher 合并。浏览器实测 52～61fps / calls 415 / tris 412k / errors 0；`guard-cartoon.glb` 卡通守卫已截图确认，Boss 因对局中始终在视野外未取得截图。
+
+- **W12-06 专业级视觉与射击一致性（2026-12-02）**：① 移除相机后坐弹簧，后坐只作用于视图模型——准心=相机前向=服务端弹道方向严格同源；本地曳光/弹孔/命中火花按「服务端弹道方向 × 命中距离」从相机重投影，贴墙/墙角不再出现视差。② 阴影相机跟随镜头（2m 对齐）并收紧到 ±40m，中画质有效精度提升约 2.25 倍；新增反向暖色补光、normalBias，暗部不再死黑。③ 草花重做：2200 簇三叶草（顶点色根深尖浅）+ 420 朵五瓣花，共用 1 个 `onBeforeCompile` 风场材质，单 draw call 摆动；实例色做色相变化。④ 云层改为天空 shader 内的 FBM 域扭曲 + 太阳银边（单 pass、无贴图），画质档位控制倍频。浏览器实测 60fps、243k tris、0 console error。
+
+- **W12-05 Boss 操作体验（2026-12-02）**：本地 Boss 改第三人称（后拉 12.5m/高 6.2m，相机遮挡自动拉近）；移动碰撞半径 1.8→1.15m，Boss 忽略 1.5m 以下道具与细杆；Boss 命中改为 12 球体体积命中 + 弱点优先；本地弹道统一从服务端权威起点出发，修复贴墙/墙角「枪口视差」；新增践踏红圈、喷射走廊/光束预警与 Boss 施法震屏；Boss 独立「巨兽作战面板」（Q/F/R、范围、冷却、硬直）；修复 Boss 按 R 误触发换弹；触屏控件挂载后再渲染，消除 SSR 水合差异。浏览器实测：第三人称巨兽可见、Q 红圈出现、60FPS。
+
+- **W12-04 守卫手感与碰撞（2026-12-02）**：基础移速 6→5.0 m/s、冲刺倍率 1.4→1.25（≈6.25）、地面加速 50 / 摩擦 7；walk bob 与冲刺 FOV 同步收敛。碰撞由「AABB 外扩方盒」改为圆 vs AABB，新增异常重叠推出 `depenetrateCircle` 与双轴受阻时的绕角辅助 `resolvePlanarMove`（服务端/客户端共用，纯正向顶墙仍会停住）。测试走位改用冲刺以对齐旧的帧数假设；`pnpm --filter @boomtown/game-server balance` 机械上界 144.2s。
+
+- **W12-03 专业级 Boss（2026-12-02）**：① 新增追踪导弹（4 枚、弧线追踪、可被任意子弹拦截、撞墙/落地/超时溅射，快照 `missiles` + `missile_detonated`）；② 弱点与硬直（头 2.2×、背部核心 3.0×，核心累计 1200 硬直值 → 6s 硬直 + 12s 免疫，硬直期间禁移动/施法且受伤 ×1.35，`boss_stunned` + `stunnedUntilMs`）；③ P2/P3 各召唤 2 只小怪，总数上限 14；④ Boss 出生面朝广场，核心背向守卫；⑤ 客户端巨型 Boss 模型（背鳍阶段色、核心发光、硬直闪烁）、导弹弹体/冲击波、R 键导弹与 HUD、弱点命中反馈；⑥ 拆分 `game-scene.tsx` → `scene/characters.tsx` + `scene/effects.tsx`（主文件 4648 → 3262 行）。设计文档：[`docs/boss-design.md`](./boss-design.md)、[`docs/gameplay-design.md`](./gameplay-design.md)。协议升级 v5。`pnpm verify` 65/65。
+
 ## 正在做
 
-`W12-02`：把资产管线接到**角色/建筑/武器**——角色需要骨骼动画（`AnimationMixer` + idle/walk/run/attack 动作名映射），建筑需要可开洞的门窗套件并同步 `WORLD_COLLIDABLES`。素材来源与授权待用户确认（Polyfork / Poly Haven / 自制）。
+`W12-10`：用测试模式（`?test=1`）复验切换角色后的技能命中、硬直与射击一致性；随后按 [`docs/boss-design.md`](./boss-design.md) §9 接 P1（护盾/回血、地形破坏）与真人 3～4 人试玩调参。
 
 ## 下一步
 
-1. 选素材来源与首批范围（建议先做喷泉、路灯、木箱、长椅四类静态道具，改清单即可换模型）。
-2. `W12-02` 角色 GLB + 动画状态机（第三人称远端与第一人称 viewmodel 共用）。
-3. `W6-01` 可进入建筑与屋顶路线（当前屋顶 6.9m / ledge 2.8m，1m 跳跃不可达，需外挂梯与攀爬锚点）。
-4. `W10-01` 补测：整机 CPU < 40% 时重跑 `node tools/acceptance/weak-network.mjs`，补 200ms 数据点与 15Hz 快照节奏。
-5. 真人 3～4 人试玩（验证小怪压力、喷射/灼烧/阶段手感）。
+1. `W12-10` 用 `?test=1` 在 Boss/守卫间切换，复验践踏/喷射/导弹命中与背部弱点硬直。
+2. 真人 3～4 人试玩，按 [`docs/gameplay-design.md`](./gameplay-design.md) §10 验收并调硬直阈值/导弹冷却。
+3. `W12-02` 守卫手持武器绑定 `MiddleHand.R`（可选，当前守卫为无枪状态）。
+4. `W6-01` 可进入建筑与屋顶路线（当前屋顶 6.9m / ledge 2.8m，1m 跳跃不可达，需外挂梯与攀爬锚点）。
+5. `W10-01` 补测：整机 CPU < 40% 时重跑 `node tools/acceptance/weak-network.mjs`，补 200ms 数据点与 15Hz 快照节奏。
 
 第一条命令：
 
@@ -87,10 +101,10 @@ $env:PORT=3001; pnpm --filter @boomtown/web start
 ## 明确不做 / 未验收
 
 - 未验收：9 守卫**同时**开火（浏览器同一时刻只允许一个标签持有指针锁）、60FPS、服务端 15Hz 快照节奏与 200ms 延迟数据点（150ms/5% 已过；宿主 CPU 饱和导致 tick 降频，补测待空闲机器）、两台真实设备、真人 3～4 人试玩、**AI 小怪的视觉外观（本机无交互桌面会话，截图抓不到 WebGL 层）**。
-- 未实现：追踪导弹、Boss 召唤小怪、防拖沓、攀爬与室内、编辑器与场景热更新。
+- 未实现：Boss 护盾/回血、地形破坏、部位破坏动画、防拖沓、攀爬与室内、编辑器与场景热更新。
 - 小怪限制：不阻挡玩家、不互相阻挡、无寻路（贴墙按 X/Z 分轴滑行）；Boss 技能不对小怪结算；小怪不攻击 Boss。
 - 已知约束：客户端预测的碰撞判定 `isBlockedAt`（`game-scene.tsx`）必须与服务端 `actor-manager.isBlocked` 保持逐字一致；改动任一侧都要同步另一侧，否则会出现贴墙回弹。
 - 明确不做（本阶段）：Socket.IO 替换、AI Boss、占位式编辑器面板；资产管线只覆盖场景道具，角色/建筑/武器接线与美术素材采购另立项，不做 Draco/meshopt 压缩解码。
 - 验收环境限制：同一 Edge 进程多标签；headless + swiftshader 的 rAF 帧率（前台 6～7 FPS）不代表真实 GPU。
-- 数值状态：`baseHp` 已按机械上界校准到 3～6 分钟区间下沿；喷射/灼烧与阶段倍率仍为初版，需真人试玩后再调。
+- 数值状态：`baseHp=225000`（每名守卫 25000），加入弱点/硬直与降速后 9 守卫机械上界 144.2s；真人局目标 3～6 分钟，需试玩复核。喷射/灼烧与阶段倍率仍为初版。
 - 待确认：设计文档 §2.7 写的是 2 人 65% / 4 人 80% / 6 人 90% 的曲线，当前实现是 1/9 线性缩放（保证任意人数 TTK 一致）。两者不一致，需产品确认后再改。

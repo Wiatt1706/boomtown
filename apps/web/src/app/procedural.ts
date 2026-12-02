@@ -10,6 +10,12 @@
 
 import * as THREE from "three";
 
+/**
+ * 全局风场时钟（秒）。植被/树木材质共用同一个 uniform 对象，
+ * 一帧只更新一次，就能让所有摆动相位一致地推进。
+ */
+export const WIND_UNIFORM = { value: 0 };
+
 /** 确定性随机数生成器（同一 seed 每次序列相同）。 */
 export function createRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -99,8 +105,45 @@ export function terrainTexture(): THREE.CanvasTexture | null {
   });
 }
 
-/** 建筑外墙：抹灰噪点 + 层间分隔线，颜色随建筑风格变化。 */
-export function wallTexture(style: string): THREE.CanvasTexture | null {
+/**
+ * 地面细节贴图：近中性的草屑/土粒/短草茎。
+ * 以高频乘法叠在 FBM 大色块上，负责「近看有颗粒」而不引入重复感的大图案；
+ * 只用一张 256px 贴图 + RepeatWrapping，显存与带宽都可忽略。
+ */
+export function groundDetailTexture(): THREE.CanvasTexture | null {
+  return makeTexture("ground-detail", 256, 733, (ctx, size, random) => {
+    ctx.fillStyle = "#efede6";
+    ctx.fillRect(0, 0, size, size);
+    // 细碎颗粒：明暗各半，避免整体偏灰
+    for (let index = 0; index < 5200; index += 1) {
+      const bright = random() > 0.52;
+      ctx.fillStyle = bright
+        ? `rgba(255,255,248,${0.1 + random() * 0.22})`
+        : `rgba(74,68,54,${0.08 + random() * 0.18})`;
+      const px = random() * size;
+      const py = random() * size;
+      ctx.fillRect(px, py, 1.2 + random() * 1.2, 1.2 + random() * 1.2);
+    }
+    // 短草茎/枯叶：低反差色相，远看是绒面，近看有方向
+    const strokes = ["#c7d0ad", "#d9cda8", "#b6ab8d", "#a9b894"] as const;
+    for (let index = 0; index < 620; index += 1) {
+      const x = random() * size;
+      const y = random() * size;
+      const length = 2.5 + random() * 5;
+      const angle = random() * Math.PI;
+      ctx.strokeStyle = strokes[Math.floor(random() * strokes.length)]!;
+      ctx.globalAlpha = 0.22 + random() * 0.3;
+      ctx.lineWidth = 0.8 + random() * 0.8;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + Math.cos(angle) * length, y + Math.sin(angle) * length);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  });
+}
+
+/** 建筑外墙：抹灰噪点 + 层间分隔线，颜色随建筑风格变化。 */export function wallTexture(style: string): THREE.CanvasTexture | null {
   const base = style === "shop" ? "#e8a17d" : "#8fb6b1";
   const key = `wall-${style}`;
   return makeTexture(key, 128, style === "shop" ? 71 : 73, (ctx, size, random) => {
@@ -363,6 +406,14 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
     metalness: 0,
   });
 
+  // 细节贴图：轻微颗粒 + 短草茎，重复铺满整块地面，专门消除「大色块塑料感」
+  const detail = groundDetailTexture();
+  if (detail) {
+    detail.repeat.set(150, 150);
+    detail.anisotropy = 8;
+    material.map = detail;
+  }
+
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = `varying vec2 vTerrainXZ;\n${shader.vertexShader}`.replace(
       "#include <begin_vertex>",
@@ -374,14 +425,19 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
       "#include <map_fragment>",
       `#include <map_fragment>
        vec2 wp = vTerrainXZ;
-       float warp = btFbm(wp * 0.055) - 0.5;
-       vec2 q = wp + vec2(warp, -warp) * 4.0;
-       float n1 = btFbm(q * 0.09);
-       float n2 = btFbm(q * 0.42);
+       float warp = btFbm(wp * 0.045) - 0.5;
+       vec2 q = wp + vec2(warp, -warp) * 5.0;
+       float n1 = btFbm(q * 0.075);
+       float n2 = btFbm(q * 0.35);
+       float macro = btFbm(q * 0.018);
+       float clump = btNoise(wp * 1.4);
+       float fine = btNoise(wp * 5.5);
 
-       vec3 grass = mix(vec3(0.20, 0.27, 0.13), vec3(0.31, 0.38, 0.19), smoothstep(0.30, 0.80, n1));
-       grass = mix(grass, vec3(0.38, 0.33, 0.20), smoothstep(0.62, 0.84, btFbm(q * 0.13)));
-       vec3 soil = mix(vec3(0.30, 0.23, 0.15), vec3(0.40, 0.32, 0.21), n2);
+       vec3 grass = mix(vec3(0.16, 0.225, 0.105), vec3(0.30, 0.385, 0.175), smoothstep(0.26, 0.78, n1));
+       // 枯草/晒黄斑块：大尺度变化，避免整片草地一个绿色
+       grass = mix(grass, vec3(0.40, 0.355, 0.195), smoothstep(0.58, 0.86, btFbm(q * 0.11)));
+       grass *= 0.86 + macro * 0.3;
+       vec3 soil = mix(vec3(0.29, 0.22, 0.14), vec3(0.41, 0.33, 0.215), n2);
        vec3 stone = mix(vec3(0.42, 0.37, 0.28), vec3(0.54, 0.48, 0.37), n2);
 
        float roadWidth = 3.4 + (n1 - 0.5) * 1.4;
@@ -397,6 +453,9 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
        color = mix(color, stone, plaza * 0.92);
        color = mix(color, stone * 0.96, road * 0.85);
        color = mix(color, mix(soil, stone, 0.35), ring * 0.8);
+       // 两层高频：草簇起伏 + 细颗粒，只做亮度扰动，不改变大色块
+       color *= 0.9 + clump * 0.16;
+       color *= 0.92 + fine * 0.16;
        color *= 0.82 + 0.36 * n2;
        color *= 1.0 - 0.10 * smoothstep(32.0, 48.0, length(wp));
        diffuseColor.rgb *= color;`,
@@ -420,7 +479,30 @@ export type DecalSurface = "concrete" | "wood" | "metal" | "grass" | "fabric" | 
  * - metal: 金属表面灼烧 + 弹孔 + 火花痕迹
  * - grass: 泥土飞溅 + 圆形弹孔
  * - fabric: 纤维撕裂 + 边缘毛边
+ *
+ * 所有材质最后都会叠一个统一的「实心弹孔核心 + 撞击环」，
+ * 保证无论打在哪个面上，第一眼都能读成一个被打穿的洞。
  */
+const DECAL_CORE_SCALE: Record<DecalSurface, number> = {
+  concrete: 0.2,
+  stone: 0.2,
+  wood: 0.21,
+  metal: 0.17,
+  grass: 0.2,
+  fabric: 0.19,
+  plastic: 0.17,
+};
+
+const DECAL_RIM_COLOR: Record<DecalSurface, string> = {
+  concrete: "rgba(214,208,192,0.32)",
+  stone: "rgba(200,196,186,0.30)",
+  wood: "rgba(150,112,72,0.38)",
+  metal: "rgba(255,226,160,0.5)",
+  grass: "rgba(74,62,36,0.38)",
+  fabric: "rgba(96,74,86,0.36)",
+  plastic: "rgba(186,186,196,0.32)",
+};
+
 export function decalTexture(surface: DecalSurface): THREE.CanvasTexture | null {
   const key = `decal-${surface}`;
   if (textureCache.has(key)) return textureCache.get(key)!;
@@ -585,6 +667,25 @@ export function decalTexture(surface: DecalSurface): THREE.CanvasTexture | null 
         break;
       }
     }
+
+    // 统一的弹孔核心：不规则的实心暗孔 + 一圈撞击环
+    const coreRadius = DECAL_CORE_SCALE[surface] * size;
+    ctx.fillStyle = "rgba(5,6,8,0.97)";
+    ctx.beginPath();
+    const coreSegments = 14;
+    for (let i = 0; i <= coreSegments; i += 1) {
+      const angle = (i / coreSegments) * Math.PI * 2;
+      const radius = coreRadius * (0.78 + random() * 0.4);
+      const px = cx + Math.cos(angle) * radius;
+      const py = cy + Math.sin(angle) * radius;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = DECAL_RIM_COLOR[surface];
+    ctx.lineWidth = Math.max(1.5, size * 0.012);
+    ctx.stroke();
   });
   return textureCache.get(key) ?? null;
 }
