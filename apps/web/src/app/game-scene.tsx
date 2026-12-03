@@ -47,7 +47,7 @@ import {
   signTexture,
   woodTexture,
 } from "./procedural";
-import { Vegetation } from "./scene/vegetation";
+import { PROCEDURAL_FOLIAGE_KINDS, Vegetation } from "./scene/vegetation";
 import { BossVisual, CharacterInstancer, GuardAvatars, WeaponModel, type SnapshotFrame } from "./scene/characters";
 import {
   Effect,
@@ -82,19 +82,25 @@ const BOB_LATERAL_SPRINT = 0.014;
 /** 落地音效的最小下落速度：小台阶/短距离掉落不触发，避免频繁“咚咚”声 */
 const LAND_SOUND_MIN_VY = -3;
 /**
- * Boss 第三人称相机（参考主流越肩视角）：
- * - 远距 + 右肩偏移：巨兽身体偏左，屏幕中心留给准心与前方目标；
- * - 相机高度随俯仰自适应：低头时抬高，抬头时保持基础高度，巨兽不会掉出画面；
- * - 被建筑遮挡时快速收镜（不穿墙），离开遮挡后缓慢拉回，避免镜头忽远忽近。
+ * Boss 第三人称相机（贴近越肩，第三人称但不失巨兽压迫感）：
+ * - 8.6m 镜头臂 + 胸口枢轴：巨兽占画面四成以上，不再是远处的小点；
+ * - 俯仰直接驱动轨道仰角：低头从上方看战场，抬头从低处仰视巨兽；
+ * - 镜头臂沿建筑做球体采样，被遮挡时立刻收镜、并把机位抬高（贴墙时改为俯视），
+ *   解除遮挡后缓慢拉回；肩部偏移让巨兽偏画面左侧，中心留给准心与技能方向。
  */
-const BOSS_CAM_DISTANCE = 15.5;
-const BOSS_CAM_PIVOT_HEIGHT = 3.4;
-const BOSS_CAM_BASE_HEIGHT = 2.6;
-const BOSS_CAM_SHOULDER = 1.15;
-const BOSS_CAM_MIN_DISTANCE = 4;
-const BOSS_CAM_LERP = 11;
-const BOSS_CAM_COLLIDE_LERP = 34;
-const BOSS_CAM_FOV_BONUS = 6;
+const BOSS_CAM_DISTANCE = 8.6;
+const BOSS_CAM_PIVOT_HEIGHT = 3.25;
+/** 中性俯仰下的轨道仰角（弧度） */
+const BOSS_CAM_BASE_ELEVATION = 0.14;
+const BOSS_CAM_SHOULDER = 0.85;
+/** 镜头臂最短比例：再短会穿进巨兽身体 */
+const BOSS_CAM_MIN_T = 0.3;
+/** 相机碰撞球半径：给镜头留出贴墙余量，避免近裁剪面啃进墙体 */
+const BOSS_CAM_RADIUS = 0.32;
+const BOSS_CAM_LERP = 16;
+/** 解除遮挡后的回拉速度（比收镜慢，避免镜头来回"呼吸"） */
+const BOSS_CAM_RECOVER_LERP = 7;
+const BOSS_CAM_FOV_BONUS = -2;
 /** ADS 过渡速率 */
 const ADS_FOV_LERP = 14;
 const SPRINT_FOV_LERP = 5;
@@ -168,29 +174,57 @@ function clampAxis(value: number, radius: number, halfSize: number): number {
   return Math.max(-halfSize + radius, Math.min(halfSize - radius, value));
 }
 
-/** 第三人称相机点是否被建筑/地图边界吞掉（用于把镜头拉近，避免穿墙）。 */
-function isCameraBlocked(x: number, y: number, z: number): boolean {
+/** 第三人称相机点是否被建筑/地图边界吞掉（用于把镜头拉近，避免穿墙）。
+ *  radius 为相机碰撞球半径：先按球体膨胀建筑，再做采样。 */
+function isCameraBlocked(x: number, y: number, z: number, radius = 0): boolean {
   if (
-    x < -WORLD_HALF_WIDTH + 0.3 ||
-    x > WORLD_HALF_WIDTH - 0.3 ||
-    z < -WORLD_HALF_DEPTH + 0.3 ||
-    z > WORLD_HALF_DEPTH - 0.3 ||
-    y < 0.6
+    x < -WORLD_HALF_WIDTH + 0.3 + radius ||
+    x > WORLD_HALF_WIDTH - 0.3 - radius ||
+    z < -WORLD_HALF_DEPTH + 0.3 + radius ||
+    z > WORLD_HALF_DEPTH - 0.3 - radius ||
+    y < 0.55 + radius
   ) {
     return true;
   }
   for (const box of WORLD_SOLIDS) {
-    if (y > box.height) continue;
+    if (y - radius > box.height) continue;
     if (
-      x > box.minX - 0.3 &&
-      x < box.maxX + 0.3 &&
-      z > box.minZ - 0.3 &&
-      z < box.maxZ + 0.3
+      x > box.minX - 0.3 - radius &&
+      x < box.maxX + 0.3 + radius &&
+      z > box.minZ - 0.3 - radius &&
+      z < box.maxZ + 0.3 + radius
     ) {
       return true;
     }
   }
   return false;
+}
+
+/** 沿镜头臂做球体采样，返回第一个撞墙点之前的展开比例（1 = 完全展开）。 */
+function sampleCameraArm(
+  pivotX: number,
+  pivotY: number,
+  pivotZ: number,
+  armX: number,
+  armY: number,
+  armZ: number,
+): number {
+  const length = Math.hypot(armX, armY, armZ);
+  const steps = Math.max(6, Math.ceil(length / 0.3));
+  for (let step = 1; step <= steps; step += 1) {
+    const s = step / steps;
+    if (
+      isCameraBlocked(
+        pivotX + armX * s,
+        pivotY + armY * s,
+        pivotZ + armZ * s,
+        BOSS_CAM_RADIUS,
+      )
+    ) {
+      return Math.max(BOSS_CAM_MIN_T, (step - 1) / steps);
+    }
+  }
+  return 1;
 }
 
 /**
@@ -435,16 +469,18 @@ export const GameScene = React.memo(function GameScene({
           {BUILDINGS.map((building) => (
             <Building key={building.id} data={building} />
           ))}
-          {TOWN_SQUARE.world.props.map((prop, index) => (
-            <PropMesh
-              key={`${prop.kind}-${index}`}
-              kind={prop.kind}
-              position={prop.position}
-              scale={prop.scale ?? 1}
-              yaw={prop.yaw ?? 0}
-              variant={index}
-            />
-          ))}
+          {TOWN_SQUARE.world.props.map((prop, index) =>
+            PROCEDURAL_FOLIAGE_KINDS.has(prop.kind) ? null : (
+              <PropMesh
+                key={`${prop.kind}-${index}`}
+                kind={prop.kind}
+                position={prop.position}
+                scale={prop.scale ?? 1}
+                yaw={prop.yaw ?? 0}
+                variant={index}
+              />
+            ),
+          )}
           <Vegetation />
         </group>
         <StaticBatcher target={staticGroupRef} />
@@ -1661,6 +1697,8 @@ function CameraRig({
   const bossCamPosRef = useRef(new THREE.Vector3());
   const bossCamInitRef = useRef(false);
   const bossOrbitYawRef = useRef<number | null>(null);
+  /** Boss 镜头臂当前展开比例（1 = 完全展开），贴墙时用于抬高仰角 */
+  const bossBoomRef = useRef(1);
   const cameraTargetRef = useRef(new THREE.Vector3());
   const lastStompIdRef = useRef(0);
   const lastBreathIdRef = useRef(0);
@@ -1988,73 +2026,90 @@ function CameraRig({
 
     if (isBoss) {
       // ===================================================================
-      // 10) Boss 第三人称相机 —— 越肩远距，让巨兽体型与技能范围可见
-      //     镜头位置从胸口枢轴向后拉；被建筑挡住时按采样点自动拉近。
+      // 10) Boss 第三人称相机 —— 贴近越肩：轨道球坐标 + 镜头臂球体采样
       // ===================================================================
       const bossPitch = THREE.MathUtils.clamp(aimPitch, -0.95, 0.8);
       const pivotX = st.pos.x;
       const pivotY = st.pos.y + BOSS_CAM_PIVOT_HEIGHT;
       const pivotZ = st.pos.z;
-      // 轨道偏航平滑：镜头围绕 Boss 的角度略慢于鼠标，转身时不会「甩镜头」
+      // 轨道偏航平滑：略慢于鼠标，保留巨兽的重量感但不拖手
       if (bossOrbitYawRef.current === null) {
         bossOrbitYawRef.current = aimYaw;
       } else {
         let orbitDiff = aimYaw - bossOrbitYawRef.current;
         while (orbitDiff > Math.PI) orbitDiff -= Math.PI * 2;
         while (orbitDiff < -Math.PI) orbitDiff += Math.PI * 2;
-        bossOrbitYawRef.current += orbitDiff * (1 - Math.exp(-18 * dt));
+        bossOrbitYawRef.current += orbitDiff * (1 - Math.exp(-26 * dt));
       }
       const orbitYaw = bossOrbitYawRef.current;
       const backX = Math.sin(orbitYaw);
       const backZ = Math.cos(orbitYaw);
       const rightX = Math.cos(orbitYaw);
       const rightZ = -Math.sin(orbitYaw);
-      // 低头抬高镜头、抬头保持基础高度：巨兽始终留在画面下半部
-      const orbitHeight = BOSS_CAM_BASE_HEIGHT + Math.max(0, -bossPitch) * 5.5;
-      // 移动时轻微拉远：给高速位移留出画面余量
-      const orbitDistance = BOSS_CAM_DISTANCE + Math.min(1.2, planarSpeed * 0.22);
-      // 巨兽步态：低频、大幅的上下起伏，强化「重」的体量感
-      const strideBob = Math.sin(bobPhaseRef.current * 0.62) * 0.075 * bobWeightRef.current;
-      const desiredX = pivotX + backX * orbitDistance + rightX * BOSS_CAM_SHOULDER;
-      const desiredY = Math.max(1.1, pivotY + orbitHeight);
-      const desiredZ = pivotZ + backZ * orbitDistance + rightZ * BOSS_CAM_SHOULDER;
-      const minT = BOSS_CAM_MIN_DISTANCE / orbitDistance;
-      let t = 1;
-      for (; t > minT; t -= 0.03) {
-        if (
-          !isCameraBlocked(
-            pivotX + (desiredX - pivotX) * t,
-            pivotY + (desiredY - pivotY) * t,
-            pivotZ + (desiredZ - pivotZ) * t,
-          )
-        ) {
-          break;
+
+      // 上一帧被建筑压缩的比例：压缩时抬高仰角，变成从上方俯视而不是贴墙
+      const compression = 1 - bossBoomRef.current;
+      const elevation = THREE.MathUtils.clamp(
+        BOSS_CAM_BASE_ELEVATION - bossPitch * 0.62 + compression * 0.32,
+        -0.2,
+        0.68,
+      );
+      const orbitDistance =
+        BOSS_CAM_DISTANCE + Math.min(0.8, planarSpeed * 0.14) + compression * 0.6;
+      const horizontal = Math.cos(elevation) * orbitDistance;
+      let armX = backX * horizontal + rightX * BOSS_CAM_SHOULDER;
+      let armY = Math.sin(elevation) * orbitDistance;
+      let armZ = backZ * horizontal + rightZ * BOSS_CAM_SHOULDER;
+
+      // 沿镜头臂做球体采样：命中建筑就停在上一段安全位置
+      let safeT = sampleCameraArm(pivotX, pivotY, pivotZ, armX, armY, armZ);
+      // 退路：贴墙时抬成更陡的俯视臂（跨过矮墙/屋檐），取两者中更展开的一个
+      if (safeT < 0.62) {
+        const liftElevation = Math.min(1.05, elevation + 0.6);
+        const liftHorizontal = Math.cos(liftElevation) * orbitDistance;
+        const liftX = backX * liftHorizontal + rightX * BOSS_CAM_SHOULDER;
+        const liftY = Math.sin(liftElevation) * orbitDistance;
+        const liftZ = backZ * liftHorizontal + rightZ * BOSS_CAM_SHOULDER;
+        const liftT = sampleCameraArm(pivotX, pivotY, pivotZ, liftX, liftY, liftZ);
+        if (liftT > safeT) {
+          armX = liftX;
+          armY = liftY;
+          armZ = liftZ;
+          safeT = liftT;
         }
       }
-      const targetX = pivotX + (desiredX - pivotX) * t;
-      const targetY = pivotY + (desiredY - pivotY) * t;
-      const targetZ = pivotZ + (desiredZ - pivotZ) * t;
+      // 收镜快、回拉慢，避免在遮挡边缘来回「呼吸」
+      const boomLerp = safeT < bossBoomRef.current ? 26 : BOSS_CAM_RECOVER_LERP;
+      bossBoomRef.current += (safeT - bossBoomRef.current) * (1 - Math.exp(-boomLerp * dt));
+      if (bossBoomRef.current > safeT) bossBoomRef.current = safeT;
+
+      const targetX = pivotX + armX * bossBoomRef.current;
+      const targetY = pivotY + armY * bossBoomRef.current;
+      const targetZ = pivotZ + armZ * bossBoomRef.current;
       if (!bossCamInitRef.current) {
         bossCamPosRef.current.set(targetX, targetY, targetZ);
         bossCamInitRef.current = true;
       } else {
-        // 被遮挡时立刻收镜，解除遮挡后缓慢拉回，避免镜头来回「呼吸」
-        const camLerp = t < 0.995 ? BOSS_CAM_COLLIDE_LERP : BOSS_CAM_LERP;
         bossCamPosRef.current.lerp(
           cameraTargetRef.current.set(targetX, targetY, targetZ),
-          1 - Math.exp(-camLerp * dt),
+          1 - Math.exp(-BOSS_CAM_LERP * dt),
         );
+        // 偏航变化仍可能让平滑后的位置切进墙角：兜底贴回安全点
         if (
           isCameraBlocked(
             bossCamPosRef.current.x,
             bossCamPosRef.current.y,
             bossCamPosRef.current.z,
+            BOSS_CAM_RADIUS,
           )
         ) {
           bossCamPosRef.current.set(targetX, targetY, targetZ);
         }
       }
+      // 步态起伏：只做巨兽体量反馈，不改变瞄准方向
+      const strideBob = Math.sin(bobPhaseRef.current * 0.62) * 0.075 * bobWeightRef.current;
       camera.position.copy(bossCamPosRef.current);
+      camera.position.y += strideBob;
       // 视线沿 Boss 的瞄准方向，准心与技能方向同源
       const dirX = -Math.sin(aimYaw) * Math.cos(aimPitch);
       const dirY = Math.sin(aimPitch);
@@ -2065,15 +2120,15 @@ function CameraRig({
         camera.position.z + dirZ * 30,
       );
       camera.lookAt(cameraTargetRef.current);
-      // 轻微侧倾 + 步态起伏：只做体量反馈，不干扰瞄准
+      // 轻微侧倾：只做体量反馈，不干扰瞄准
       camera.rotateZ(Math.sin(bobPhaseRef.current * 0.62) * 0.006 * bobWeightRef.current);
       camera.translateX(shakeOffset.x + bobX * 0.35);
-      camera.translateY(shakeOffset.y + strideBob);
-      // 防止相机贴地：最低高度由 isCameraBlocked 的 y<0.6 保护，这里再兜底
-      if (camera.position.y < 0.9) camera.position.y = 0.9;
+      camera.translateY(shakeOffset.y);
+      if (camera.position.y < 1.2) camera.position.y = 1.2;
     } else {
       bossCamInitRef.current = false;
       bossOrbitYawRef.current = null;
+      bossBoomRef.current = 1;
       camera.position.set(st.pos.x, st.pos.y + EYE_HEIGHT + bobY, st.pos.z);
       // YXZ：先偏航再俯仰，roll 只做后坐的轻微侧倾
       camera.rotation.set(aimPitch, aimYaw, 0, "YXZ");

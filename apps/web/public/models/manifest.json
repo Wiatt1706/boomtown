@@ -2,9 +2,6 @@
   "version": 2,
   "_note": "真实模型清单。把 .glb 放进 apps/web/public/models/ 下，再在 props 里按 world 的 prop kind 登记。约定：米制单位、原点在底面中心、正面朝 +Z；单位或朝向不同用 scale / yawDeg / yOffset 校正。未登记的 kind、以及登记了但文件缺失或解析失败的，一律自动回退到程序化几何，不会白屏。素材来源与授权见同目录 CREDITS.md。",
   "props": {
-    "tree": { "file": "/models/olive-tree-3cb4a4.glb", "scale": 1.0 },
-    "bush": { "file": "/models/prickly-pear-cactus-57e065.glb", "scale": 1.0 },
-    "flowers": { "file": "/models/bougainvillea-cb4728.glb", "scale": 1.0 },
     "pottedplant": { "file": "/models/basil-pot-125949.glb", "scale": 3.2 },
     "rock": { "file": "/models/rock.glb", "scale": 2.0 },
     "log": { "file": "/models/log.glb", "scale": 2.4 },

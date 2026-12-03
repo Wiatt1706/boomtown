@@ -32,7 +32,13 @@ const textureCache = new Map<string, THREE.CanvasTexture>();
 
 type Draw = (ctx: CanvasRenderingContext2D, size: number, random: () => number) => void;
 
-function makeTexture(key: string, size: number, seed: number, draw: Draw): THREE.CanvasTexture | null {
+function makeTexture(
+  key: string,
+  size: number,
+  seed: number,
+  draw: Draw,
+  colorSpace: THREE.ColorSpace = THREE.SRGBColorSpace,
+): THREE.CanvasTexture | null {
   const cached = textureCache.get(key);
   if (cached) return cached;
   if (typeof document === "undefined") return null;
@@ -44,7 +50,7 @@ function makeTexture(key: string, size: number, seed: number, draw: Draw): THREE
     if (!ctx) return null;
     draw(ctx, size, createRng(seed));
     const texture = new THREE.CanvasTexture(canvas);
-    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.colorSpace = colorSpace;
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
     texture.anisotropy = 4;
@@ -141,6 +147,89 @@ export function groundDetailTexture(): THREE.CanvasTexture | null {
     }
     ctx.globalAlpha = 1;
   });
+}
+
+/**
+ * 地表法线贴图：多倍频值噪声高度场 → Sobel 差分 → 切线空间法线。
+ * 只负责「草皮/土粒的微起伏」，让掠射光下有真实颗粒感；
+ * 与颜色细节贴图分开平铺（normalMap 有自己的 UV 变换），不产生图案重复。
+ */
+export function groundNormalTexture(): THREE.CanvasTexture | null {
+  const key = "ground-normal";
+  const cached = textureCache.get(key);
+  if (cached) return cached;
+  if (typeof document === "undefined") return null;
+  try {
+    const size = 256;
+    const canvas = document.createElement("canvas");
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const random = createRng(907);
+    // 可平铺的高度场：每倍频用可环绕的网格做双线性 + smoothstep 插值
+    const height = new Float32Array(size * size);
+    for (let octave = 0; octave < 5; octave += 1) {
+      const cells = 4 << octave;
+      const grid = new Float32Array(cells * cells);
+      for (let index = 0; index < grid.length; index += 1) grid[index] = random();
+      const amplitude = 1 / (1 << octave);
+      const scale = cells / size;
+      for (let y = 0; y < size; y += 1) {
+        for (let x = 0; x < size; x += 1) {
+          const fx = x * scale;
+          const fy = y * scale;
+          const x0 = Math.floor(fx);
+          const y0 = Math.floor(fy);
+          const tx = fx - x0;
+          const ty = fy - y0;
+          const sx = tx * tx * (3 - 2 * tx);
+          const sy = ty * ty * (3 - 2 * ty);
+          const x1 = (x0 + 1) % cells;
+          const y1 = (y0 + 1) % cells;
+          const v00 = grid[y0 * cells + x0]!;
+          const v10 = grid[y0 * cells + x1]!;
+          const v01 = grid[y1 * cells + x0]!;
+          const v11 = grid[y1 * cells + x1]!;
+          const top = v00 + (v10 - v00) * sx;
+          const bottom = v01 + (v11 - v01) * sx;
+          const index = y * size + x;
+          height[index] = (height[index] ?? 0) + (top + (bottom - top) * sy) * amplitude;
+        }
+      }
+    }
+    const image = ctx.createImageData(size, size);
+    const strength = 7;
+    for (let y = 0; y < size; y += 1) {
+      for (let x = 0; x < size; x += 1) {
+        const left = height[y * size + ((x - 1 + size) % size)]!;
+        const right = height[y * size + ((x + 1) % size)]!;
+        const up = height[((y - 1 + size) % size) * size + x]!;
+        const down = height[((y + 1) % size) * size + x]!;
+        let nx = (left - right) * strength;
+        let ny = (down - up) * strength;
+        const length = Math.hypot(nx, ny, 1);
+        nx /= length;
+        ny /= length;
+        const nz = 1 / length;
+        const index = (y * size + x) * 4;
+        image.data[index] = Math.round((nx * 0.5 + 0.5) * 255);
+        image.data[index + 1] = Math.round((ny * 0.5 + 0.5) * 255);
+        image.data[index + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+        image.data[index + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.NoColorSpace;
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.anisotropy = 4;
+    textureCache.set(key, texture);
+    return texture;
+  } catch {
+    return null;
+  }
 }
 
 /** 建筑外墙：抹灰噪点 + 层间分隔线，颜色随建筑风格变化。 */export function wallTexture(style: string): THREE.CanvasTexture | null {
@@ -413,6 +502,15 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
     detail.anisotropy = 8;
     material.map = detail;
   }
+  // 微起伏法线：让低角度阳光扫过地面时出现草皮/土粒的细碎高光
+  const normal = groundNormalTexture();
+  if (normal) {
+    normal.repeat.set(80, 80);
+    normal.anisotropy = 8;
+    material.normalMap = normal;
+    material.normalScale.set(0.6, 0.6);
+  }
+  material.dithering = true;
 
   material.onBeforeCompile = (shader) => {
     shader.vertexShader = `varying vec2 vTerrainXZ;\n${shader.vertexShader}`.replace(
@@ -430,34 +528,40 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
        float n1 = btFbm(q * 0.075);
        float n2 = btFbm(q * 0.35);
        float macro = btFbm(q * 0.018);
-       float clump = btNoise(wp * 1.4);
+       float clump = btNoise(wp * 1.3);
        float fine = btNoise(wp * 5.5);
+       float micro = btNoise(wp * 16.0);
 
-       vec3 grass = mix(vec3(0.16, 0.225, 0.105), vec3(0.30, 0.385, 0.175), smoothstep(0.26, 0.78, n1));
-       // 枯草/晒黄斑块：大尺度变化，避免整片草地一个绿色
-       grass = mix(grass, vec3(0.40, 0.355, 0.195), smoothstep(0.58, 0.86, btFbm(q * 0.11)));
-       grass *= 0.86 + macro * 0.3;
-       vec3 soil = mix(vec3(0.29, 0.22, 0.14), vec3(0.41, 0.33, 0.215), n2);
-       vec3 stone = mix(vec3(0.42, 0.37, 0.28), vec3(0.54, 0.48, 0.37), n2);
+       // 草地：柔和低饱和的旷野色 —— 阴处冷绿、向阳嫩绿、干草偏暖黄
+       vec3 grassDeep = vec3(0.122, 0.182, 0.082);
+       vec3 grassLit = vec3(0.295, 0.395, 0.162);
+       vec3 grass = mix(grassDeep, grassLit, smoothstep(0.24, 0.80, n1));
+       grass = mix(grass, vec3(0.455, 0.415, 0.225), smoothstep(0.60, 0.90, btFbm(q * 0.105)) * 0.55);
+       grass *= 0.84 + macro * 0.34;
+       grass *= 0.94 + clump * 0.14;
 
-       float roadWidth = 3.4 + (n1 - 0.5) * 1.4;
-       float roadX = 1.0 - smoothstep(roadWidth - 0.6, roadWidth + 0.7, abs(wp.x));
-       float roadZ = 1.0 - smoothstep(roadWidth - 0.6, roadWidth + 0.7, abs(wp.y));
-       float road = max(roadX, roadZ) * smoothstep(0.18, 0.52, n1 + 0.12);
+       vec3 soil = mix(vec3(0.225, 0.172, 0.110), vec3(0.390, 0.312, 0.200), n2);
+       vec3 stone = mix(vec3(0.378, 0.342, 0.268), vec3(0.545, 0.500, 0.408), n2);
+
+       float roadWidth = 3.2 + (n1 - 0.5) * 1.2;
+       float roadX = 1.0 - smoothstep(roadWidth - 0.8, roadWidth + 0.9, abs(wp.x));
+       float roadZ = 1.0 - smoothstep(roadWidth - 0.8, roadWidth + 0.9, abs(wp.y));
+       float road = max(roadX, roadZ) * smoothstep(0.15, 0.55, n1 + 0.1);
        // 环城土路：半径 26m，把两侧商业街与住宅区的门口连成一圈
-       float ring = 1.0 - smoothstep(1.3, 2.6, abs(length(wp) - 26.0));
-       ring *= 0.72 + 0.28 * smoothstep(0.1, 0.5, n2);
-       float plaza = 1.0 - smoothstep(12.5, 14.2, length(wp));
+       float ring = 1.0 - smoothstep(1.4, 2.8, abs(length(wp) - 26.0));
+       ring *= 0.70 + 0.30 * smoothstep(0.1, 0.5, n2);
+       float plaza = 1.0 - smoothstep(12.8, 14.4, length(wp));
 
-       vec3 color = mix(grass, soil, smoothstep(0.55, 0.78, n1));
-       color = mix(color, stone, plaza * 0.92);
-       color = mix(color, stone * 0.96, road * 0.85);
-       color = mix(color, mix(soil, stone, 0.35), ring * 0.8);
-       // 两层高频：草簇起伏 + 细颗粒，只做亮度扰动，不改变大色块
-       color *= 0.9 + clump * 0.16;
-       color *= 0.92 + fine * 0.16;
-       color *= 0.82 + 0.36 * n2;
-       color *= 1.0 - 0.10 * smoothstep(32.0, 48.0, length(wp));
+       vec3 color = mix(grass, soil, smoothstep(0.56, 0.80, n1));
+       color = mix(color, stone, plaza * 0.94);
+       color = mix(color, stone * 0.97, road * 0.86);
+       color = mix(color, mix(soil, stone, 0.38), ring * 0.82);
+       // 三层高频：草簇起伏 + 细颗粒 + 微尘，只做亮度扰动，不改变大色块
+       color *= 0.93 + clump * 0.14;
+       color *= 0.95 + fine * 0.10;
+       color *= 0.97 + micro * 0.06;
+       color *= 0.88 + 0.24 * n2;
+       color *= 1.0 - 0.09 * smoothstep(34.0, 60.0, length(wp));
        diffuseColor.rgb *= color;`,
     );
   };
