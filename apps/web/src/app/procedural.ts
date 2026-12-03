@@ -533,12 +533,16 @@ export function createTerrainMaterial(): THREE.MeshStandardMaterial {
        float micro = btNoise(wp * 16.0);
 
        // 草地：柔和低饱和的旷野色 —— 阴处冷绿、向阳嫩绿、干草偏暖黄
-       vec3 grassDeep = vec3(0.122, 0.182, 0.082);
-       vec3 grassLit = vec3(0.295, 0.395, 0.162);
+       // 整体亮度刻意压暗一档：草簇本身已经很亮，地面必须更暗，
+       // 草才会「从地里长出来」而不是浮在一层亮绿地毯上。
+       vec3 grassDeep = vec3(0.078, 0.118, 0.050);
+       vec3 grassLit = vec3(0.185, 0.262, 0.108);
        vec3 grass = mix(grassDeep, grassLit, smoothstep(0.24, 0.80, n1));
-       grass = mix(grass, vec3(0.455, 0.415, 0.225), smoothstep(0.60, 0.90, btFbm(q * 0.105)) * 0.55);
+       grass = mix(grass, vec3(0.455, 0.415, 0.225), smoothstep(0.60, 0.90, btFbm(q * 0.105)) * 0.42);
        grass *= 0.84 + macro * 0.34;
        grass *= 0.94 + clump * 0.14;
+       // 草根层的深色斑块：细碎的暗绿，近看是草根/苔藓，远看让地面有绒感
+       grass = mix(grass, vec3(0.058, 0.088, 0.040), smoothstep(0.30, 0.78, fine) * 0.34);
 
        vec3 soil = mix(vec3(0.225, 0.172, 0.110), vec3(0.390, 0.312, 0.200), n2);
        vec3 stone = mix(vec3(0.378, 0.342, 0.268), vec3(0.545, 0.500, 0.408), n2);

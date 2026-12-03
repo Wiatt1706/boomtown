@@ -1266,47 +1266,50 @@ const SKY_FRAGMENT = /* glsl */ `
 
     int octaves = uCloudQuality < 0.5 ? 2 : (uCloudQuality < 1.5 ? 3 : 4);
     bool warp = uCloudQuality >= 0.5;
-    float silver = pow(sunDot, 3.0);
-    vec3 cloudShadow = mix(uHorizon * 0.78, vec3(0.52, 0.58, 0.72), 0.5);
-    vec3 cloudLit = mix(vec3(1.0, 0.99, 0.95), uSunColor, 0.32);
+    float silver = pow(sunDot, 4.0);
+    // 云的明暗必须和天空拉开：阴影侧偏冷灰蓝、受光侧接近纯白，
+    // 否则云和天空亮度接近，在画面里直接「消失」（之前看不到云的原因）
+    vec3 cloudLit = mix(vec3(1.04, 1.03, 0.99), uSunColor, 0.22);
+    vec3 cloudShadow = mix(vec3(0.40, 0.46, 0.60), uHorizon * 0.66, 0.35);
 
     vec3 color = sky;
 
     // ---- 高空云层：与 y=110 的平面求交，缓慢漂移 ----
-    if (dir.y > 0.008) {
+    if (dir.y > 0.004) {
       float t = (110.0 - cameraPosition.y) / max(dir.y, 0.02);
       vec2 p = cameraPosition.xz + dir.xz * t;
-      vec2 wind = vec2(uTime * 0.010, uTime * 0.004);
-      float density = cloudDensity(p * 0.019 + wind, octaves, warp);
-      float mask = smoothstep(uCloudCover, uCloudCover + 0.16, density);
-      float horizonFade = smoothstep(0.01, 0.14, dir.y);
-      float alpha = mask * horizonFade * 0.94;
-      vec3 cloudColor = mix(
-        cloudShadow,
-        cloudLit,
-        clamp(silver + density * 0.5, 0.0, 1.0)
-      );
-      // 云底压暗、边缘受光，拉开体积感
-      cloudColor = mix(cloudColor, cloudShadow * 0.92, smoothstep(0.5, 0.95, density) * 0.35);
-      cloudColor += uSunColor * silver * (1.0 - density) * 0.55;
-      color = mix(color, cloudColor, alpha);
+      vec2 wind = vec2(uTime * 0.011, uTime * 0.0045);
+      vec2 coords = p * 0.017 + wind;
+      float density = cloudDensity(coords, octaves, warp);
+      float mask = smoothstep(uCloudCover, uCloudCover + 0.10, density);
+      // 朝太阳方向偏移采样一次：密度差就是云团的自阴影，是最省体积感的一步
+      float ahead = cloudDensity(coords + normalize(uSunDir.xz) * 0.22, 2, false);
+      float lit = clamp(1.0 - (ahead - density) * 3.0, 0.0, 1.0);
+      vec3 cloudColor = mix(cloudShadow, cloudLit, lit * 0.85 + silver * 0.35);
+      cloudColor += uSunColor * silver * (1.0 - density) * 0.9;
+      // 云底压暗，顶部提亮，读起来有厚度而不是一块灰斑
+      cloudColor *= 0.84 + density * 0.3;
+      float horizonFade = smoothstep(0.0, 0.05, dir.y);
+      color = mix(color, cloudColor, mask * horizonFade * 0.96);
     }
 
-    // ---- 低空碎云：更快的漂移、只在低仰角出现，贴着地平线飘过 ----
-    if (uCloudQuality >= 0.5 && dir.y > 0.015) {
+    // ---- 低空碎云：更快的漂移，贴着地平线飘过，保证平视也能看见云 ----
+    if (uCloudQuality >= 0.5 && dir.y > 0.004) {
       float t2 = (52.0 - cameraPosition.y) / max(dir.y, 0.04);
       vec2 p2 = cameraPosition.xz + dir.xz * t2;
-      vec2 wind2 = vec2(uTime * 0.026, uTime * 0.012);
-      float d2 = cloudDensity(p2 * 0.052 + wind2, 3, true);
-      float m2 = smoothstep(uCloudCover + 0.05, uCloudCover + 0.3, d2);
-      // 只保留地平线上方一小段，接近天顶处淡出，避免「糊上一层」
-      m2 *= smoothstep(0.015, 0.12, dir.y) * (1.0 - smoothstep(0.22, 0.46, dir.y));
-      vec3 c2 = mix(cloudShadow * 1.04, cloudLit, clamp(silver + d2 * 0.4, 0.0, 1.0));
-      color = mix(color, c2, m2 * 0.42);
+      vec2 wind2 = vec2(uTime * 0.028, uTime * 0.013);
+      vec2 coords2 = p2 * 0.042 + wind2;
+      float d2 = cloudDensity(coords2, 3, true);
+      float m2 = smoothstep(uCloudCover + 0.06, uCloudCover + 0.24, d2);
+      // 只保留地平线上方一段，接近天顶处淡出，避免「糊上一层」
+      m2 *= smoothstep(0.005, 0.06, dir.y) * (1.0 - smoothstep(0.26, 0.55, dir.y));
+      vec3 c2 = mix(cloudShadow * 1.12, cloudLit, 0.42 + silver * 0.4);
+      color = mix(color, c2, m2 * 0.55);
     }
 
     // 地平线雾带：与 fog 颜色一致，天地衔接不再有硬边
-    color = mix(uHorizon, color, smoothstep(-0.03, 0.11, dir.y));
+    // 过渡带压得很窄：太宽会把整条低空云带一起洗成地平线色
+    color = mix(uHorizon, color, smoothstep(-0.03, 0.075, dir.y));
     gl_FragColor = vec4(color, 1.0);
     // 天空也走与场景一致的 tone mapping + 输出色彩空间，
     // 否则手写 shader 会偏暗偏灰，和雾/地面永远对不上（廉价感的根源之一）
@@ -1321,7 +1324,7 @@ const SUN_COLOR_HIGH = new THREE.Color("#fff6dc");
 const SUN_COLOR_LOW = new THREE.Color("#ffc07a");
 const HORIZON_DAY = new THREE.Color("#ffe6c4");
 const HORIZON_WARM = new THREE.Color("#ffcf9e");
-const TOP_DAY = new THREE.Color("#6fa7dd");
+const TOP_DAY = new THREE.Color("#5c99d6");
 const TOP_WARM = new THREE.Color("#8f9ecb");
 
 function smoothstep(edge0: number, edge1: number, value: number): number {
@@ -1358,7 +1361,7 @@ function Atmosphere({
       uSunDir: { value: new THREE.Vector3(-0.45, 0.7, 0.35).normalize() },
       uTime: { value: 0 },
       uCloudQuality: { value: 1 },
-      uCloudCover: { value: 0.38 },
+      uCloudCover: { value: 0.56 },
     }),
     [],
   );
@@ -1369,8 +1372,9 @@ function Atmosphere({
     if (!uniforms) return;
     uniforms.uCloudQuality!.value =
       quality === "high" ? 2 : quality === "medium" ? 1 : 0;
-    // 高画质云量略薄，保留更多暖色天空；低画质云层更整块，减少高频闪烁
-    uniforms.uCloudCover!.value = quality === "low" ? 0.42 : 0.38;
+    // 云量阈值取在噪声均值之上：低于这个值整片天空会糊成一层灰，
+    // 高于它才有清晰的云块轮廓与留蓝的间隙
+    uniforms.uCloudCover!.value = quality === "low" ? 0.62 : 0.56;
   }, [quality]);
 
   const rain = useMemo(() => {
@@ -3083,7 +3087,7 @@ function PostFX({ quality }: { quality: QualityTier }) {
     }
     if (preset.bloom) {
       instance.addPass(
-        new UnrealBloomPass(new THREE.Vector2(size.width, size.height), 0.32, 0.7, 0.82),
+        new UnrealBloomPass(new THREE.Vector2(size.width, size.height), 0.26, 0.7, 1.15),
       );
     }
     instance.addPass(new OutputPass());
