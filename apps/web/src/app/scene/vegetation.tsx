@@ -45,6 +45,23 @@ export const PROCEDURAL_FOLIAGE_KINDS: ReadonlySet<string> = new Set([
 
 const atlasCache = new Map<string, THREE.CanvasTexture | null>();
 
+/**
+ * 角色与植被的交互状态：CameraRig 每帧写入，植被 shader 直接读取。
+ * 走普通对象而不是 React state —— 每帧都不触发任何 re-render。
+ */
+export const VEGETATION_STATE = {
+  x: 0,
+  z: 0,
+  vx: 0,
+  vz: 0,
+  /** 推开半径倍率：Boss 体量大，推开的草丛范围更宽 */
+  strength: 1,
+};
+
+/** (世界 x, 世界 z, 速度 x, 速度 z) */
+const PLAYER_UNIFORM = { value: new THREE.Vector4(0, 0, 0, 0) };
+const PUSH_UNIFORM = { value: 1 };
+
 function makeAtlas(
   key: string,
   size: number,
@@ -87,6 +104,7 @@ function bleedAtlasColors(ctx: CanvasRenderingContext2D, size: number): void {
   const data = image.data;
   const at = (x: number, y: number) => (y * size + x) * 4;
   for (let pass = 0; pass < 2; pass += 1) {
+    let painted = false;
     for (let y = 0; y < size; y += 1) {
       for (let x = 0; x < size; x += 1) {
         const index = at(x, y);
@@ -109,8 +127,11 @@ function bleedAtlasColors(ctx: CanvasRenderingContext2D, size: number): void {
         data[index + 1] = data[source + 1]!;
         data[index + 2] = data[source + 2]!;
         data[index + 3] = 2;
+        painted = true;
       }
     }
+    // 上一轮一个像素都没画到说明已经扩完，提前结束
+    if (!painted) break;
   }
   ctx.putImageData(image, 0, 0);
 }
@@ -557,6 +578,69 @@ function fernAtlasTexture(): THREE.CanvasTexture | null {
   return makeAtlas("foliage-fern", 512, 907, paintFernAtlas, true);
 }
 
+/* ---------- 远景林带（impostor 贴图） ---------- */
+
+/**
+ * 整棵树的预处理贴图：树干 + 多团柔和树冠。
+ * 远景只画 2 张交叉面片，视线里却是完整的树冠轮廓 —— 这就是
+ * 独立游戏常用的 impostor / billboard LOD：用一张图换掉几千个三角面。
+ */
+function paintForestTreeAtlas(
+  ctx: CanvasRenderingContext2D,
+  size: number,
+  random: () => number,
+): void {
+  const cell = size / 2;
+  for (let variant = 0; variant < 4; variant += 1) {
+    const ox = (variant % 2) * cell;
+    const oy = Math.floor(variant / 2) * cell;
+    const centerX = ox + cell * 0.5;
+    const baseY = oy + cell - 4;
+    const trunkHeight = cell * (0.4 + random() * 0.12);
+    const trunkTop = baseY - trunkHeight;
+
+    ctx.fillStyle = "#4b4634";
+    ctx.beginPath();
+    ctx.moveTo(centerX - cell * 0.045, baseY);
+    ctx.lineTo(centerX - cell * 0.018, trunkTop);
+    ctx.lineTo(centerX + cell * 0.018, trunkTop);
+    ctx.lineTo(centerX + cell * 0.045, baseY);
+    ctx.closePath();
+    ctx.fill();
+
+    const canopyY = trunkTop - cell * 0.02;
+    const spreadX = cell * (0.3 + random() * 0.08);
+    const spreadY = cell * (0.26 + random() * 0.06);
+    const blobs = 30 + Math.floor(random() * 12);
+    for (let index = 0; index < blobs; index += 1) {
+      const angle = random() * Math.PI * 2;
+      const distance = Math.sqrt(random());
+      const x = centerX + Math.cos(angle) * distance * spreadX;
+      const y = canopyY + Math.sin(angle) * distance * spreadY;
+      const radius = cell * (0.055 + random() * 0.075);
+      const shade = 0.34 + random() * 0.3;
+      const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+      gradient.addColorStop(0, `rgba(${Math.round(96 * shade + 44)}, ${Math.round(132 * shade + 52)}, ${Math.round(72 * shade + 38)}, 1)`);
+      gradient.addColorStop(0.72, `rgba(${Math.round(86 * shade + 38)}, ${Math.round(120 * shade + 46)}, ${Math.round(64 * shade + 34)}, 0.86)`);
+      gradient.addColorStop(1, "rgba(90,120,60,0)");
+      ctx.fillStyle = gradient;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // 树冠底部压暗，让树「坐」在雾里而不是浮着
+    const shade = ctx.createLinearGradient(0, canopyY + spreadY * 0.5, 0, canopyY + spreadY);
+    shade.addColorStop(0, "rgba(30,42,24,0)");
+    shade.addColorStop(1, "rgba(30,42,24,0.55)");
+    ctx.fillStyle = shade;
+    ctx.fillRect(ox, canopyY + spreadY * 0.5, cell, spreadY * 0.5);
+  }
+}
+
+function forestTreeAtlasTexture(): THREE.CanvasTexture | null {
+  return makeAtlas("foliage-forest-tree", 512, 1201, paintForestTreeAtlas, true);
+}
+
 /* ---------- 树皮 / 接触阴影 ---------- */
 
 function paintBark(
@@ -840,6 +924,24 @@ function buildGrassClump(
   return mergeCards(cards);
 }
 
+/** 中远距离草层 LOD：只有 2 张卡片，但尺寸更大、更密，负责补住细草 mip 后的空隙。 */
+function buildGrassCarpet(seed: number, sizeScale: number): THREE.BufferGeometry {
+  const random = createRng(seed);
+  const cards = [0, 2].map((cell, index) => {
+    const card = makeCard({
+      cell,
+      width: (1.15 + random() * 0.7) * sizeScale,
+      height: (0.85 + random() * 0.45) * sizeScale,
+      bend: 0.16 + random() * 0.16,
+      segments: 2,
+      rootShade: 0.72,
+    });
+    card.rotateY(index * Math.PI * 0.5 + random() * 0.6);
+    return card;
+  });
+  return mergeCards(cards);
+}
+
 function buildFlowerClump(
   cells: readonly number[],
   seed: number,
@@ -884,6 +986,27 @@ function buildFernClump(seed: number): THREE.BufferGeometry {
   return mergeCards(cards);
 }
 
+/** 远景树 LOD：两张交叉大卡片，共享一张烘焙树冠贴图。 */
+function buildTreeBillboard(seed: number, cell: number): THREE.BufferGeometry {
+  const random = createRng(seed);
+  const cards = [0, 1].map((index) => {
+    const card = makeCard({
+      cell,
+      width: 7.4,
+      height: 13,
+      bend: 0.1,
+      segments: 2,
+      rootShade: 0.7,
+    });
+    card.rotateY(index * Math.PI * 0.5 + (random() - 0.5) * 0.5);
+    return card;
+  });
+  const merged = mergeCards(cards);
+  // 稍微埋进地面，避免底部出现一条硬边
+  merged.translate(0, -0.35, 0);
+  return merged;
+}
+
 /* ------------------------------------------------------------------ */
 /* 材质：风场注入                                                      */
 /* ------------------------------------------------------------------ */
@@ -902,6 +1025,9 @@ interface FoliageMaterialOptions {
   roughness?: number;
   fadeNear?: number;
   fadeFar?: number;
+  /** 只在中远距离出现（草地上层的粗粒度 LOD 层，避免近处堆叠过draw） */
+  fadeInNear?: number;
+  fadeInFar?: number;
   doubleSide?: boolean;
 }
 
@@ -916,6 +1042,8 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
     roughness = 0.9,
     fadeNear = 0,
     fadeFar = 0,
+    fadeInNear = 0,
+    fadeInFar = 0,
     doubleSide = true,
   } = options;
   const material = new THREE.MeshStandardMaterial({
@@ -928,23 +1056,33 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
   });
   material.alphaToCoverage = true;
 
-  const fadeBlock =
-    fadeFar > 0
-      ? `
-      #ifdef USE_INSTANCING
-        float camDistance = distance(cameraPosition, vec3(iRoot.x, 0.0, iRoot.y));
-        transformed *= 1.0 - smoothstep(${fadeNear.toFixed(1)}, ${fadeFar.toFixed(1)}, camDistance);
-      #endif`
-      : "";
+  const fadeLines: string[] = [];
+  if (fadeFar > 0) {
+    fadeLines.push(
+      `float camDistance = distance(cameraPosition, vec3(iRoot.x, 0.0, iRoot.y));
+       transformed *= 1.0 - smoothstep(${fadeNear.toFixed(1)}, ${fadeFar.toFixed(1)}, camDistance);`,
+    );
+  }
+  if (fadeInFar > 0) {
+    fadeLines.push(
+      `float camDistanceIn = distance(cameraPosition, vec3(iRoot.x, 0.0, iRoot.y));
+       transformed *= smoothstep(${fadeInNear.toFixed(1)}, ${fadeInFar.toFixed(1)}, camDistanceIn);`,
+    );
+  }
+  const fadeBlock = fadeLines.length > 0 ? `#ifdef USE_INSTANCING\n${fadeLines.join("\n")}\n#endif` : "";
 
   material.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = WIND_UNIFORM;
+    shader.uniforms.uPlayer = PLAYER_UNIFORM;
+    shader.uniforms.uPush = PUSH_UNIFORM;
     shader.vertexShader = shader.vertexShader
       .replace(
         "#include <common>",
         `#include <common>
         attribute float aBend;
-        uniform float uWindTime;`,
+        uniform float uWindTime;
+        uniform vec4 uPlayer;
+        uniform float uPush;`,
       )
       .replace(
         "#include <begin_vertex>",
@@ -961,6 +1099,17 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
         float windFlutter = sin(uWindTime * 3.2 + iRoot.x * 0.9 + position.y * 5.5 + position.x * 2.0);
         vec3 windWorld = vec3(0.40 + windGust * 0.62 + windFlutter * ${flutter.toFixed(3)}, 0.0,
                               0.18 + cos(windPhase * 0.81 + 0.6) * 0.32);
+
+        // 角色交互：脚下草丛被推开（径向）+ 沿移动方向倾倒，
+        // 让玩家穿过草地时能看到一条被踩开的路径。
+        vec2 toPlayer = iRoot - uPlayer.xy;
+        float playerDist = length(toPlayer);
+        float pushMask = 1.0 - smoothstep(0.6 * uPush, 2.4 * uPush, playerDist);
+        vec2 pushDir = playerDist > 0.001 ? toPlayer / playerDist : vec2(0.0);
+        float velLen = length(uPlayer.zw);
+        vec2 wakeDir = velLen > 0.05 ? uPlayer.zw / velLen : vec2(0.0);
+        windWorld.xz += (pushDir * 0.85 + wakeDir * min(velLen, 4.0) * 0.26) * pushMask * pushMask * 1.5;
+
         float windBend = pow(aBend, 1.5) * ${sway.toFixed(3)};
         #ifdef USE_INSTANCING
           mat3 instRot = mat3(instanceMatrix);
@@ -976,6 +1125,20 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
         `#include <beginnormal_vertex>
         objectNormal = normalize(mix(objectNormal, vec3(0.0, 1.0, 0.0), ${normalUp.toFixed(2)}));`,
       );
+    shader.fragmentShader = shader.fragmentShader
+      // 抗闪烁：细草叶远距离 mip 后会一根根闪烁/消失。
+      // 用屏幕空间导数把 alpha 裁剪做成软过渡，再由 alpha-to-coverage
+      // 交给 MSAA 解析成覆盖率；同时随距离轻微抬高 alpha，让远草读成连续色块。
+      .replace(
+        "#include <alphatest_fragment>",
+        `#ifdef USE_ALPHATEST
+          float vegEdge = max(fwidth(diffuseColor.a) * 0.5, 0.003);
+          diffuseColor.a = smoothstep(alphaTest - vegEdge, alphaTest + vegEdge * 1.6, diffuseColor.a);
+          diffuseColor.a *= 1.0 + smoothstep(9.0, 30.0, length(vViewPosition)) * 0.7;
+          diffuseColor.a = clamp(diffuseColor.a, 0.0, 1.0);
+          if (diffuseColor.a < 0.02) discard;
+        #endif`,
+      );
     // 叶片透光：太阳在叶片背后时，薄片会透出暖色轮廓光。
     // 独立游戏里这一项比加面数更能「去塑料感」，且只是一个 dot + pow。
     if (translucency > 0) {
@@ -990,7 +1153,7 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
     }
   };
   material.customProgramCacheKey = () =>
-    `foliage-v3:${sway}:${flutter}:${normalUp}:${translucency}:${fadeNear}:${fadeFar}:${alphaTest}`;
+    `foliage-v4:${sway}:${flutter}:${normalUp}:${translucency}:${fadeNear}:${fadeFar}:${fadeInNear}:${fadeInFar}:${alphaTest}`;
   return material;
 }
 
@@ -1319,6 +1482,36 @@ const SHRUB_PLACEMENTS: FoliagePoint[] = SHRUB_PROPS.map((prop, index) => {
   };
 });
 
+/* 远景林带：小镇之外的一圈树墙，越远越稀、越大，配合雾形成层层退远的森林。 */
+const FOREST_PLACEMENTS: FoliagePoint[] = (() => {
+  const random = createRng(9001);
+  const points: FoliagePoint[] = [];
+  const count = 168;
+  for (let index = 0; index < count; index += 1) {
+    const angle = (index / count) * Math.PI * 2 + (random() - 0.5) * 0.55;
+    // 内圈密、外圈疏且更大：越远越大，配合雾形成层层退远的森林
+    const inner = index % 3 !== 0;
+    const radius = inner ? 56 + random() * 18 : 76 + random() * 108;
+    const depth = (radius - 56) / 128;
+    const scale = (inner ? 0.78 : 0.95) + random() * 0.45 + depth * 0.62;
+    const shade = 0.86 + random() * 0.24;
+    points.push({
+      x: Math.cos(angle) * radius,
+      y: 0,
+      z: Math.sin(angle) * radius,
+      scaleX: scale * (0.9 + random() * 0.2),
+      scaleY: scale * (0.92 + random() * 0.24),
+      scaleZ: scale * (0.9 + random() * 0.2),
+      yaw: random() * Math.PI * 2,
+      leanX: (random() - 0.5) * 0.03,
+      leanZ: (random() - 0.5) * 0.03,
+      shadow: 0,
+      tint: new THREE.Color(0.74 * shade, 0.86 * shade, 0.66 * shade),
+    });
+  }
+  return points;
+})();
+
 /* ------------------------------------------------------------------ */
 /* 组件                                                                */
 /* ------------------------------------------------------------------ */
@@ -1345,19 +1538,20 @@ function GrassField() {
   const geometryA = useMemo(() => buildGrassClump([0, 1, 2], 17, 1), []);
   const geometryB = useMemo(() => buildGrassClump([3, 2, 1], 29, 1), []);
   const tallGeometry = useMemo(() => buildGrassClump([1, 3], 41, 1.45), []);
+  const carpetGeometry = useMemo(() => buildGrassCarpet(53, 1), []);
   const material = useMemo(
     () =>
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.26,
+            alphaTest: 0.24,
             sway: 0.2,
             flutter: 0.4,
             normalUp: 0.8,
             translucency: 0.34,
             roughness: 1,
-            fadeNear: 30,
-            fadeFar: 44,
+            fadeNear: 26,
+            fadeFar: 42,
           })
         : null,
     [texture],
@@ -1367,21 +1561,59 @@ function GrassField() {
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.26,
+            alphaTest: 0.24,
             sway: 0.26,
             flutter: 0.36,
             normalUp: 0.8,
             translucency: 0.38,
             roughness: 1,
-            fadeNear: 28,
-            fadeFar: 40,
+            fadeNear: 24,
+            fadeFar: 38,
+          })
+        : null,
+    [texture],
+  );
+  // 中远距离粗草层：只在 20m 外出现，用更少的实例补满视野，避免远处草地变稀
+  const carpetMaterial = useMemo(
+    () =>
+      texture
+        ? createFoliageMaterial({
+            map: texture,
+            alphaTest: 0.22,
+            sway: 0.24,
+            flutter: 0.3,
+            normalUp: 0.85,
+            translucency: 0.3,
+            roughness: 1,
+            fadeInNear: 18,
+            fadeInFar: 30,
+            fadeFar: 90,
+            fadeNear: 62,
+          })
+        : null,
+    [texture],
+  );
+  // 地图边界外的一圈草垫：避免「可玩区草地 → 远处林带」之间露出光秃的绿色地面
+  const outerMaterial = useMemo(
+    () =>
+      texture
+        ? createFoliageMaterial({
+            map: texture,
+            alphaTest: 0.22,
+            sway: 0.24,
+            flutter: 0.3,
+            normalUp: 0.85,
+            translucency: 0.3,
+            roughness: 1,
+            fadeFar: 130,
+            fadeNear: 96,
           })
         : null,
     [texture],
   );
   const points = useMemo(
     () =>
-      scatterClusters(101, 640, 8, 18, {
+      scatterClusters(101, 1500, 8, 18, {
         plaza: true,
         road: true,
         scaleMin: 0.82,
@@ -1392,7 +1624,7 @@ function GrassField() {
   );
   const tallPoints = useMemo(
     () =>
-      scatterClusters(137, 96, 5, 11, {
+      scatterClusters(137, 140, 5, 11, {
         plaza: true,
         road: true,
         scaleMin: 0.95,
@@ -1401,26 +1633,83 @@ function GrassField() {
       }),
     [],
   );
+  const carpetPoints = useMemo(
+    () =>
+      scatterClusters(167, 300, 3, 7, {
+        plaza: true,
+        road: true,
+        scaleMin: 0.9,
+        scaleMax: 1.35,
+        tint: grassTint,
+      }),
+    [],
+  );
+  const outerPoints = useMemo(() => {
+    const random = createRng(1789);
+    const points: FoliagePoint[] = [];
+    for (let index = 0; index < 760; index += 1) {
+      const angle = random() * Math.PI * 2;
+      // 45~57m 的环形草垫：接住小镇边界到远景林带之间的地面
+      const radius = 45.5 + Math.sqrt(random()) * 12;
+      const x = Math.cos(angle) * radius;
+      const z = Math.sin(angle) * radius;
+      // 边界处仍有建筑，别把草种进屋里
+      if (isDecorBlocked(x, z, { plaza: false, road: false, margin: 0.4 })) continue;
+      const scale = 0.9 + random() * 0.55;
+      points.push({
+        x,
+        y: 0,
+        z,
+        scaleX: scale,
+        scaleY: scale * (0.9 + random() * 0.3),
+        scaleZ: scale,
+        yaw: random() * Math.PI * 2,
+        leanX: (random() - 0.5) * 0.1,
+        leanZ: (random() - 0.5) * 0.1,
+        shadow: 0,
+        tint: grassTint(random),
+      });
+    }
+    return points;
+  }, []);
   const [pointsA, pointsB] = useMemo(() => splitAlternating(points), [points]);
   const refA = useRef<THREE.InstancedMesh>(null);
   const refB = useRef<THREE.InstancedMesh>(null);
   const refTall = useRef<THREE.InstancedMesh>(null);
+  const refCarpet = useRef<THREE.InstancedMesh>(null);
+  const refOuter = useRef<THREE.InstancedMesh>(null);
 
   useEffect(() => {
     fillFoliageInstances(refA.current, pointsA, true);
     fillFoliageInstances(refB.current, pointsB, true);
     fillFoliageInstances(refTall.current, tallPoints, true);
-  }, [pointsA, pointsB, tallPoints]);
+    fillFoliageInstances(refCarpet.current, carpetPoints, true);
+    fillFoliageInstances(refOuter.current, outerPoints, true);
+  }, [pointsA, pointsB, tallPoints, carpetPoints, outerPoints]);
 
   useDispose(() => {
     geometryA.dispose();
     geometryB.dispose();
     tallGeometry.dispose();
+    carpetGeometry.dispose();
     material?.dispose();
     tallMaterial?.dispose();
-  }, [geometryA, geometryB, tallGeometry, material, tallMaterial]);
+    carpetMaterial?.dispose();
+    outerMaterial?.dispose();
+  }, [
+    geometryA,
+    geometryB,
+    tallGeometry,
+    carpetGeometry,
+    material,
+    tallMaterial,
+    carpetMaterial,
+    outerMaterial,
+  ]);
 
-  if (!material || !tallMaterial || points.length === 0) return null;
+  if (!material || !tallMaterial || !carpetMaterial || !outerMaterial || points.length === 0) {
+    return null;
+  }
   return (
     <>
       <instancedMesh
@@ -1438,6 +1727,18 @@ function GrassField() {
       <instancedMesh
         ref={refTall}
         args={[tallGeometry, tallMaterial, tallPoints.length]}
+        frustumCulled={false}
+        receiveShadow
+      />
+      <instancedMesh
+        ref={refCarpet}
+        args={[carpetGeometry, carpetMaterial, carpetPoints.length]}
+        frustumCulled={false}
+        receiveShadow
+      />
+      <instancedMesh
+        ref={refOuter}
+        args={[carpetGeometry, outerMaterial, outerPoints.length]}
         frustumCulled={false}
         receiveShadow
       />
@@ -1880,10 +2181,72 @@ function Stones() {
   );
 }
 
-/** 植被总入口：风场时钟 + 草 / 野花 / 树 / 灌木 / 石块。 */
+function ForestBackdrop() {
+  const texture = useMemo(() => forestTreeAtlasTexture(), []);
+  const materials = useMemo(() => {
+    if (!texture) return null;
+    return [0, 1].map(
+      () =>
+        createFoliageMaterial({
+          map: texture,
+          alphaTest: 0.28,
+          sway: 0.1,
+          flutter: 0.1,
+          normalUp: 0.3,
+          translucency: 0.3,
+          roughness: 1,
+        }),
+    );
+  }, [texture]);
+  const geometries = useMemo(
+    () => [0, 1].map((cell) => buildTreeBillboard(1501 + cell * 97, cell)),
+    [],
+  );
+  const groups = useMemo(
+    () => [0, 1].map((variant) => FOREST_PLACEMENTS.filter((_, index) => index % 2 === variant)),
+    [],
+  );
+  const refA = useRef<THREE.InstancedMesh>(null);
+  const refB = useRef<THREE.InstancedMesh>(null);
+  const refs = [refA, refB];
+
+  useEffect(() => {
+    fillFoliageInstances(refA.current, groups[0] ?? [], true);
+    fillFoliageInstances(refB.current, groups[1] ?? [], true);
+  }, [groups]);
+
+  useDispose(() => {
+    for (const geometry of geometries) geometry.dispose();
+    if (materials) for (const material of materials) material.dispose();
+  }, [geometries, materials]);
+
+  if (!materials) return null;
+  return (
+    <>
+      {materials.map((material, index) => (
+        <instancedMesh
+          key={index}
+          ref={refs[index]}
+          args={[geometries[index]!, material, (groups[index] ?? []).length]}
+          frustumCulled={false}
+        />
+      ))}
+    </>
+  );
+}
+
+/** 植被总入口：风场时钟 + 草 / 野花 / 树 / 灌木 / 石块 + 远景林带。 */
 export function Vegetation() {
   useFrame(() => {
     WIND_UNIFORM.value = performance.now() / 1000;
+    // 角色位置/速度 → shader：草丛被推开并留下拖尾
+    PLAYER_UNIFORM.value.set(
+      VEGETATION_STATE.x,
+      VEGETATION_STATE.z,
+      VEGETATION_STATE.vx,
+      VEGETATION_STATE.vz,
+    );
+    PUSH_UNIFORM.value = VEGETATION_STATE.strength;
   });
 
   return (
@@ -1895,6 +2258,7 @@ export function Vegetation() {
       <TreeGrove />
       <ShrubField />
       <Stones />
+      <ForestBackdrop />
     </>
   );
 }

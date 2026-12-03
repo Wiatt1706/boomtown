@@ -47,7 +47,7 @@ import {
   signTexture,
   woodTexture,
 } from "./procedural";
-import { PROCEDURAL_FOLIAGE_KINDS, Vegetation } from "./scene/vegetation";
+import { PROCEDURAL_FOLIAGE_KINDS, VEGETATION_STATE, Vegetation } from "./scene/vegetation";
 import { BossVisual, CharacterInstancer, GuardAvatars, WeaponModel, type SnapshotFrame } from "./scene/characters";
 import {
   Effect,
@@ -1959,6 +1959,13 @@ function CameraRig({
     // 6) Walk Bob —— 走路/冲刺时相机做正弦上下 + 左右摆动，角色"活起来"
     //    起停用权重平滑，避免松键瞬间 bob 突然归零造成"跳一下"
     // =====================================================================
+    // 植被交互：把脚下位置与水平速度交给植被 shader（草被推开 + 拖尾），
+    // 每帧只写一个普通对象，不触发 React 更新。
+    VEGETATION_STATE.x = st.pos.x;
+    VEGETATION_STATE.z = st.pos.z;
+    VEGETATION_STATE.vx = st.velX;
+    VEGETATION_STATE.vz = st.velZ;
+    VEGETATION_STATE.strength = isBoss ? 1.9 : 1;
     const ads = !!look.current.ads;
     const isSprinting = !isBoss && sprinting;
     const sprintVisual = isSprinting && !ads ? 1 : 0;
