@@ -2,9 +2,9 @@
 
 ```yaml
 updated: 2026-12-03
-phase: W12-09 Boss 专业镜头跟随与动态模糊已实现
-next_id: W12-10
-gate: test 65/65 · typecheck ok · 浏览器 60fps / calls 418 / errors 0 · 转向模糊实机截图通过
+phase: W12-10 草原生态系统移植已实现（草叶几何 + 弹簧阻尼踩踏场 + 实例化野花）
+next_id: W12-11
+gate: test 65/65 · typecheck ok · 浏览器 medium 档 calls 313 / tris 738k / programs 52 / errors 0 · 踩踏手感未做真人复核
 blocked: none
 ```
 
@@ -43,6 +43,8 @@ blocked: none
 - **W10-01 弱网注入与网络遥测（2026-12-02）**：WebRTC DataChannel 走 UDP，CDP 的 `Network.emulateNetworkConditions` 只作用于 HTTP/WebSocket，因此改为客户端等价注入——新增 [`net-sim.ts`](../apps/web/src/app/net-sim.ts)：`?net=150,5`（单程 150ms + 5% 丢包，`?net=latency:200,loss:5,jitter:20` 亦可）让下行服务端事件统一延迟交付、其中快照再按概率丢弃，上行 input 与 ping 延迟发出/按概率丢弃（reliable 的射击/切枪/技能/交互不参与丢包）。遥测经 `window.__boomtownNet.stats()` 暴露：上行发送速率/丢包、服务端应用速率（读自己 Actor 的 `sequence`）、下行原始到达与交付速率、间隔分位、tick 间隔、乱序丢弃、注入滞后、ping/pong RTT。新增 [`tools/acceptance/weak-network.mjs`](../tools/acceptance/weak-network.mjs)（两个独立浏览器进程 + `?render=0` 去掉软件渲染干扰）。**150ms/5% 七项检查全部通过**：输入 26.7~30.3 次/秒、发送端丢包 3.6%、服务端应用 30.6 次/秒、注入滞后 p95 50.5ms、RTT p50 486ms（≈2×150 + 宿主开销）、交付/原始快照比 7.4/7.9 且乱序 0、12s 位移 13.4m、0 控制台错误。**未判定**：服务端 15Hz 快照节奏——测量期间整机 CPU ≈91%，服务端 tick 实测降到 7.9Hz；**未取得**：200ms/5% 数据点（该次浏览器被 CPU 饿死，数据无效）。见 [`docs/acceptance/2026-12-02-weak-network.md`](./acceptance/2026-12-02-weak-network.md)。
 
 - **W12-01 场景道具模型资产管线（2026-12-02）**：新增 [`apps/web/public/models/manifest.json`](../apps/web/public/models/manifest.json)（`kind → { file, scale, yawDeg, yOffset, shadows }`）与 [`apps/web/src/app/assets.ts`](../apps/web/src/app/assets.ts)：清单运行时拉取、`three` 自带 `GLTFLoader` 加载（不新增依赖）、同文件共享缓存、克隆实例化（缩放/朝向/阴影）、失败静默回退；`PropMesh` 命中清单渲染 GLB，否则走原 `ProceduralProp`，零资产时画面与接入前等价。开发期用 `PROP_SOLIDS`（`packages/world` 新导出）比对模型包围盒与碰撞盒并告警，碰撞数据仍由服务端权威。已用临时测试 GLB 在真实客户端跑通全链路（控制台打出 `fountain 模型 0.84×0.95×0.84m / 碰撞 4.60×1.20×4.60m`），测试资产已删、`props` 保持为空。见 [`docs/acceptance/2026-12-02-model-asset-pipeline.md`](./acceptance/2026-12-02-model-asset-pipeline.md)。
+
+- **W12-10 草原生态系统移植（2026-12-03）**：把参考单文件 `botw_stylized_grassland_diorama.html` 的草地做法落到本仓库，新增 [`scene/grassland.tsx`](../apps/web/src/app/scene/grassland.tsx)，替换原「贴图卡片」草地与野花（旧 `GrassField` / `WildflowerField` 及草/花图集代码已删除，约 700 行）。① **真草叶几何**：分段带状面（主草 4 段 / 高草 5 段）+ `InstancedMesh`，逐株朝向、倾角、宽度、高度、色相；主草层贴地铺满、高草穗只长在开阔草甸且草尖泛暖金。顶点着色器实现世界坐标多阶阵风、根部 AO 渐变、叶片法线与向上法线融合、逆光/侧逆光次表面透光，末尾接 `tonemapping_fragment` + `colorspace_fragment` 与场景色调一致。② **2D 弹簧阻尼踩踏场（160×160，`DataTexture`）**：所有角色（守卫 / Boss / 小怪）每帧按速度施加径向 + 拖曳冲量，草被压弯后按胡克定律回弹；Boss 半径 2.9m、守卫 1.05m，力度按弹簧稳态反推到全速约 0.5m 压弯。③ **撒点与地表一致**：0.5m 预计算遮罩（广场 / 十字主路 / 环城路 / 建筑 / 道具）双线性采样，草线不出现在石板与道路上，边缘按遮罩系数自然变矮；树冠下草色转深。④ **实例化野花**：雏菊 / 薰衣草 / 金凤花 / 粉花四种低面数几何（茎 + 花冠 + 花芯烘焙顶点色），与草共用风场时钟摆动，4 个 draw call。⑤ 数量按画质档位：low 16k+1.8k、medium 30k+3.6k、high 46k+5.8k 草叶，野花 400/700/1000；场景状态改由 `game-scene` 的 `sceneStateRef` 传入。验证：`tsc --noEmit` 通过；浏览器（headless Edge / Vega 8 / medium）截图确认草叶与薰衣草可见、GPU errors 0、programs 52、calls 313 / tris 738k。**未验证**：真人跑动时的踩踏拖尾与回弹手感、真实 GPU 帧率、低/高画质档位实机表现。
 
 - **W12-09 Boss 镜头跟随与动态模糊（2026-12-03）**：① 镜头轨道偏航改 18/s 平滑，快速转身时相机围绕 Boss 的角度略慢于鼠标，不再硬甩；② 移动时镜头距离 +1.2m、FOV +3°（指数插值），强化巨兽位移体量；③ 新增 Boss 专属动态模糊：`ShaderPass` 7 采样屏幕空间方向模糊，方向/强度由镜头角速度逐帧驱动，静止时整 pass 关闭；medium/high 档启用，low 档关闭。④ medium 档仅在 Boss 视角创建 composer，守卫视角保持直接渲染，避免常驻后处理开销。实机验证：转向帧出现方向性拖影、静止帧恢复锐利，60fps / calls 418 / 0 shader 错误。
 

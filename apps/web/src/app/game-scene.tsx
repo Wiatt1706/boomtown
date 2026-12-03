@@ -481,7 +481,7 @@ export const GameScene = React.memo(function GameScene({
               />
             ),
           )}
-          <Vegetation />
+          <Vegetation quality={tier} sceneStateRef={sceneStateRef} />
         </group>
         <StaticBatcher target={staticGroupRef} />
         <SceneReady onReady={onSceneReady} />
