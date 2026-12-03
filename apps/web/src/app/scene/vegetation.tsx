@@ -136,12 +136,12 @@ function bleedAtlasColors(ctx: CanvasRenderingContext2D, size: number): void {
   ctx.putImageData(image, 0, 0);
 }
 
-/** 旷野之息式草色：根部偏冷绿，中段嫩绿，梢部带阳光黄，整体柔和低饱和。 */
+/** 草色：根部冷绿、中段饱和嫩绿、梢部只到暖黄绿，不能过白否则逆光会糊成一片白点。 */
 const GRASS_PALETTES = [
-  { root: "#41552c", mid: "#6d8a3e", tip: "#c6d78e" },
-  { root: "#455a2e", mid: "#74913f", tip: "#d3e19c" },
-  { root: "#3f532b", mid: "#6a863a", tip: "#c0d284" },
-  { root: "#475c30", mid: "#75943f", tip: "#cfdf97" },
+  { root: "#3a4d26", mid: "#5b7830", tip: "#8b9f4a" },
+  { root: "#3d5229", mid: "#628036", tip: "#93a758" },
+  { root: "#374925", mid: "#57742e", tip: "#86993f" },
+  { root: "#40562b", mid: "#67853a", tip: "#97aa55" },
 ] as const;
 
 function drawGrassBlade(
@@ -197,14 +197,14 @@ function paintGrassAtlas(
     const palette = GRASS_PALETTES[variant]!;
     const centerX = ox + cell * 0.5;
     const baseY = oy + cell - 8;
-    const blades = 34 + Math.floor(random() * 14);
+    const blades = 44 + Math.floor(random() * 14);
     for (let index = 0; index < blades; index += 1) {
       const depth = index / blades;
-      const x = centerX + (random() - 0.5) * cell * 0.62;
-      const height = cell * (0.4 + random() * 0.55);
-      const lean = (random() - 0.5) * cell * 0.52;
-      // 纤细叶片：1.2~2.8px，远看是成片的丝线而不是色块
-      const width = 1.2 + random() * 1.6;
+      const x = centerX + (random() - 0.5) * cell * 0.66;
+      const height = cell * (0.42 + random() * 0.5);
+      const lean = (random() - 0.5) * cell * 0.58;
+      // 纤细叶片：0.9~2.2px，远看是成片的丝线而不是色块
+      const width = 0.9 + random() * 1.3;
       const dry = random() > 0.92;
       ctx.globalAlpha = 0.58 + depth * 0.34;
       drawGrassBlade(
@@ -595,45 +595,81 @@ function paintForestTreeAtlas(
     const ox = (variant % 2) * cell;
     const oy = Math.floor(variant / 2) * cell;
     const centerX = ox + cell * 0.5;
-    const baseY = oy + cell - 4;
-    const trunkHeight = cell * (0.4 + random() * 0.12);
+    const baseY = oy + cell - 3;
+    const trunkHeight = cell * (0.3 + random() * 0.1);
     const trunkTop = baseY - trunkHeight;
 
-    ctx.fillStyle = "#4b4634";
+    // 主干 + 两根分叉，让树冠不是「插在棍子上」
+    ctx.strokeStyle = "#4a4433";
+    ctx.fillStyle = "#4a4433";
     ctx.beginPath();
-    ctx.moveTo(centerX - cell * 0.045, baseY);
-    ctx.lineTo(centerX - cell * 0.018, trunkTop);
-    ctx.lineTo(centerX + cell * 0.018, trunkTop);
-    ctx.lineTo(centerX + cell * 0.045, baseY);
+    ctx.moveTo(centerX - cell * 0.032, baseY);
+    ctx.lineTo(centerX - cell * 0.014, trunkTop);
+    ctx.lineTo(centerX + cell * 0.014, trunkTop);
+    ctx.lineTo(centerX + cell * 0.032, baseY);
     ctx.closePath();
     ctx.fill();
-
-    const canopyY = trunkTop - cell * 0.02;
-    const spreadX = cell * (0.3 + random() * 0.08);
-    const spreadY = cell * (0.26 + random() * 0.06);
-    const blobs = 30 + Math.floor(random() * 12);
-    for (let index = 0; index < blobs; index += 1) {
-      const angle = random() * Math.PI * 2;
-      const distance = Math.sqrt(random());
-      const x = centerX + Math.cos(angle) * distance * spreadX;
-      const y = canopyY + Math.sin(angle) * distance * spreadY;
-      const radius = cell * (0.055 + random() * 0.075);
-      const shade = 0.34 + random() * 0.3;
-      const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
-      gradient.addColorStop(0, `rgba(${Math.round(96 * shade + 44)}, ${Math.round(132 * shade + 52)}, ${Math.round(72 * shade + 38)}, 1)`);
-      gradient.addColorStop(0.72, `rgba(${Math.round(86 * shade + 38)}, ${Math.round(120 * shade + 46)}, ${Math.round(64 * shade + 34)}, 0.86)`);
-      gradient.addColorStop(1, "rgba(90,120,60,0)");
-      ctx.fillStyle = gradient;
+    ctx.lineWidth = cell * 0.012;
+    for (let branch = 0; branch < 3; branch += 1) {
+      const angle = -Math.PI / 2 + (branch - 1) * 0.72 + (random() - 0.5) * 0.3;
       ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.moveTo(centerX, trunkTop + cell * 0.02);
+      ctx.quadraticCurveTo(
+        centerX + Math.cos(angle) * cell * 0.1,
+        trunkTop + Math.sin(angle) * cell * 0.12,
+        centerX + Math.cos(angle) * cell * 0.19,
+        trunkTop + Math.sin(angle) * cell * 0.22,
+      );
+      ctx.stroke();
     }
+
+    // 树冠：3~4 个互相重叠的团块，形成有起伏的阔叶轮廓
+    const canopyY = trunkTop - cell * 0.03;
+    const spreadX = cell * (0.35 + random() * 0.06);
+    const spreadY = cell * (0.29 + random() * 0.05);
+    const lobes = 3 + Math.floor(random() * 2);
+    for (let lobe = 0; lobe < lobes; lobe += 1) {
+      const lobeX = centerX + (random() - 0.5) * spreadX * 0.95;
+      const lobeY = canopyY + (random() - 0.5) * spreadY * 0.7;
+      const lobeRadius = cell * (0.14 + random() * 0.06);
+      const blobs = 26 + Math.floor(random() * 14);
+      for (let index = 0; index < blobs; index += 1) {
+        const angle = random() * Math.PI * 2;
+        const distance = Math.sqrt(random()) * lobeRadius;
+        const x = lobeX + Math.cos(angle) * distance;
+        const y = lobeY + Math.sin(angle) * distance * 0.86;
+        const radius = cell * (0.04 + random() * 0.035);
+        // 右侧（受光面）更亮，左侧压暗，整片林子在逆光/侧光下都有体积
+        const sunSide = Math.min(1, Math.max(0, (x - centerX) / spreadX + 0.5));
+        const shade = 0.2 + random() * 0.16 + sunSide * 0.26;
+        const gradient = ctx.createRadialGradient(x, y, 0, x, y, radius);
+        gradient.addColorStop(
+          0,
+          `rgba(${Math.round(70 + 70 * shade)}, ${Math.round(96 + 78 * shade)}, ${Math.round(52 + 52 * shade)}, 1)`,
+        );
+        gradient.addColorStop(
+          0.7,
+          `rgba(${Math.round(58 + 58 * shade)}, ${Math.round(84 + 64 * shade)}, ${Math.round(44 + 44 * shade)}, 0.8)`,
+        );
+        gradient.addColorStop(1, "rgba(64,88,50,0)");
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
     // 树冠底部压暗，让树「坐」在雾里而不是浮着
-    const shade = ctx.createLinearGradient(0, canopyY + spreadY * 0.5, 0, canopyY + spreadY);
-    shade.addColorStop(0, "rgba(30,42,24,0)");
-    shade.addColorStop(1, "rgba(30,42,24,0.55)");
-    ctx.fillStyle = shade;
-    ctx.fillRect(ox, canopyY + spreadY * 0.5, cell, spreadY * 0.5);
+    const bottomShade = ctx.createLinearGradient(
+      0,
+      canopyY + spreadY * 0.35,
+      0,
+      canopyY + spreadY * 0.95,
+    );
+    bottomShade.addColorStop(0, "rgba(28,38,24,0)");
+    bottomShade.addColorStop(1, "rgba(28,38,24,0.6)");
+    ctx.fillStyle = bottomShade;
+    ctx.fillRect(ox, canopyY + spreadY * 0.35, cell, spreadY * 0.6);
   }
 }
 
@@ -911,11 +947,11 @@ function buildGrassClump(
   const cards = cells.map((cell, index) => {
     const card = makeCard({
       cell,
-      width: (0.7 + random() * 0.5) * sizeScale,
-      height: (0.5 + random() * 0.4) * sizeScale,
-      bend: 0.1 + random() * 0.16,
+      width: (0.6 + random() * 0.4) * sizeScale,
+      height: (0.3 + random() * 0.26) * sizeScale,
+      bend: 0.07 + random() * 0.13,
       segments: 2,
-      rootShade: 0.74,
+      rootShade: 0.76,
     });
     card.rotateY((index / cells.length) * Math.PI * 2 + (random() - 0.5) * 0.8);
     card.translate((random() - 0.5) * 0.12, 0, (random() - 0.5) * 0.12);
@@ -924,22 +960,9 @@ function buildGrassClump(
   return mergeCards(cards);
 }
 
-/** 中远距离草层 LOD：只有 2 张卡片，但尺寸更大、更密，负责补住细草 mip 后的空隙。 */
-function buildGrassCarpet(seed: number, sizeScale: number): THREE.BufferGeometry {
-  const random = createRng(seed);
-  const cards = [0, 2].map((cell, index) => {
-    const card = makeCard({
-      cell,
-      width: (1.15 + random() * 0.7) * sizeScale,
-      height: (0.85 + random() * 0.45) * sizeScale,
-      bend: 0.16 + random() * 0.16,
-      segments: 2,
-      rootShade: 0.72,
-    });
-    card.rotateY(index * Math.PI * 0.5 + random() * 0.6);
-    return card;
-  });
-  return mergeCards(cards);
+/** 中远距离草垫：与近景同一套卡片，只放大尺寸、降低实例数，过渡时轮廓不会突变。 */
+function buildGrassCarpet(seed: number): THREE.BufferGeometry {
+  return buildGrassClump([0, 1, 2], seed, 1.15);
 }
 
 function buildFlowerClump(
@@ -992,8 +1015,8 @@ function buildTreeBillboard(seed: number, cell: number): THREE.BufferGeometry {
   const cards = [0, 1].map((index) => {
     const card = makeCard({
       cell,
-      width: 7.4,
-      height: 13,
+      width: 7.9,
+      height: 12,
       bend: 0.1,
       segments: 2,
       rootShade: 0.7,
@@ -1133,8 +1156,9 @@ function createFoliageMaterial(options: FoliageMaterialOptions): THREE.MeshStand
         "#include <alphatest_fragment>",
         `#ifdef USE_ALPHATEST
           float vegEdge = max(fwidth(diffuseColor.a) * 0.5, 0.003);
-          diffuseColor.a = smoothstep(alphaTest - vegEdge, alphaTest + vegEdge * 1.6, diffuseColor.a);
-          diffuseColor.a *= 1.0 + smoothstep(9.0, 30.0, length(vViewPosition)) * 0.7;
+          diffuseColor.a = smoothstep(alphaTest - vegEdge, alphaTest + vegEdge * 1.2, diffuseColor.a);
+          // 远处细叶 mip 后覆盖率下降，轻微抬高 alpha 补密；抬太多会发灰发白
+          diffuseColor.a *= 1.0 + smoothstep(10.0, 32.0, length(vViewPosition)) * 0.32;
           diffuseColor.a = clamp(diffuseColor.a, 0.0, 1.0);
           if (diffuseColor.a < 0.02) discard;
         #endif`,
@@ -1233,10 +1257,9 @@ interface TreeAsset {
 }
 
 const BARK_COLORS = ["#6d5c46", "#77664d", "#5f5140", "#82705a"] as const;
-const OLIVE_LEAF_COLORS = ["#7f9067", "#8d9c73", "#71835a", "#9aa780", "#abb48f"] as const;
 const SHRUB_LEAF_COLORS = ["#556b3b", "#617845", "#6b8250", "#4c6135"] as const;
 const BLOSSOM_COLORS = ["#c4738f", "#d08aa1", "#b86787", "#dd9bb0"] as const;
-const TREE_HEIGHT_REF = 4.2;
+const TREE_HEIGHT_REF = 6.5;
 
 /** 程序化橄榄树：分形枝干 + 叶簇卡片，每套骨架都是一个独立变体。 */
 function buildTree(seed: number): TreeAsset {
@@ -1262,11 +1285,14 @@ function buildTree(seed: number): TreeAsset {
   };
 
   const pushLeaf = (anchor: THREE.Vector3, spread: number) => {
-    const size = 0.2 + random() * 0.16;
-    const geometry = new THREE.PlaneGeometry(size, size, 1, 1);
+    // 一张卡片 = 图集里的一簇叶片，因此尺寸要接近「一捧叶子」而不是单片叶
+    const size = 0.72 + random() * 0.62;
+    const geometry = new THREE.PlaneGeometry(size, size * (0.86 + random() * 0.3), 1, 1);
     remapUvToCell(geometry, Math.floor(random() * 4));
-    color.set(OLIVE_LEAF_COLORS[Math.floor(random() * OLIVE_LEAF_COLORS.length)]!);
-    color.offsetHSL((random() - 0.5) * 0.03, (random() - 0.5) * 0.08, (random() - 0.5) * 0.08);
+    // 顶点色只保留中性明暗，色相完全交给每棵树的实例色：
+    // 同一套模型可以瞬间从橄榄绿变成粉紫，无需换模型。
+    const brightness = 0.72 + random() * 0.28;
+    color.setRGB(brightness * 0.98, brightness, brightness * 0.9);
     setVertexColor(geometry, color);
     geometry.applyQuaternion(
       new THREE.Quaternion().setFromEuler(
@@ -1275,13 +1301,13 @@ function buildTree(seed: number): TreeAsset {
     );
     const direction = new THREE.Vector3(
       random() - 0.5,
-      (random() - 0.2) * 1.4,
+      (random() - 0.2) * 1.2,
       random() - 0.5,
     ).normalize();
     const position = anchor
       .clone()
-      .addScaledVector(direction, spread * (0.25 + Math.sqrt(random()) * 0.85));
-    position.y += (random() - 0.2) * spread * 0.5;
+      .addScaledVector(direction, spread * (0.2 + Math.sqrt(random()) * 0.9));
+    position.y += (random() - 0.25) * spread * 0.45;
     geometry.translate(position.x, position.y, position.z);
     setConstantBend(geometry, 0.6 + random() * 0.4);
     leafParts.push(geometry);
@@ -1304,13 +1330,13 @@ function buildTree(seed: number): TreeAsset {
     addSegment(mid, end, radius * 0.82, radius * (depth === 0 ? 0.35 : 0.68));
 
     if (depth === 0) {
-      const leafCount = 9 + Math.floor(random() * 8);
-      for (let index = 0; index < leafCount; index += 1) pushLeaf(end, 0.8);
+      const leafCount = 13 + Math.floor(random() * 8);
+      for (let index = 0; index < leafCount; index += 1) pushLeaf(end, 1.05);
       return;
     }
-    const clump = 4 + Math.floor(random() * 5);
+    const clump = 5 + Math.floor(random() * 5);
     for (let index = 0; index < clump; index += 1) {
-      pushLeaf(mid.clone().lerp(end, 0.35 + random() * 0.6), 0.55);
+      pushLeaf(mid.clone().lerp(end, 0.25 + random() * 0.7), 0.72);
     }
     const branches = depth === 2 ? 3 : 2;
     for (let index = 0; index < branches; index += 1) {
@@ -1336,15 +1362,15 @@ function buildTree(seed: number): TreeAsset {
   for (let index = 0; index < leaders; index += 1) {
     const angle = (index / leaders) * Math.PI * 2 + random() * 0.8;
     const direction = new THREE.Vector3(
-      Math.cos(angle) * 0.26,
+      Math.cos(angle) * 0.24,
       1,
-      Math.sin(angle) * 0.26,
+      Math.sin(angle) * 0.24,
     ).normalize();
     grow(
       new THREE.Vector3(0, 0, 0),
       direction,
-      1.9 + random() * 0.7,
-      0.18 + random() * 0.05,
+      2.4 + random() * 0.8,
+      0.2 + random() * 0.06,
       2,
     );
   }
@@ -1392,7 +1418,7 @@ function buildShrub(seed: number, flowering: boolean): TreeAsset {
 
   const leafCount = 110 + Math.floor(random() * 40);
   for (let index = 0; index < leafCount; index += 1) {
-    const size = 0.14 + random() * 0.12;
+    const size = 0.34 + random() * 0.24;
     const geometry = new THREE.PlaneGeometry(size, size, 1, 1);
     remapUvToCell(geometry, Math.floor(random() * 4));
     const blossom = flowering && random() < 0.34;
@@ -1436,10 +1462,22 @@ const SHRUB_PROPS = TOWN_SQUARE.world.props.filter(
   (prop) => prop.kind === "bush" || prop.kind === "flowers",
 );
 
-/** 每棵树：随机朝向 / 轻微倾斜 / 非均匀尺度 / 叶色偏置，保证没有两棵一样。 */
+/**
+ * 树的叶色：统一由实例色决定（顶点色是中性的），
+ * 因此同一套几何可以长成橄榄绿，也可以直接调成粉紫 —— Azure Nature 那种配色玩法。
+ */
+const TREE_LEAF_GREENS = ["#8ba567", "#7a9454", "#9ab075", "#6d874c", "#94a86f"] as const;
+const TREE_LEAF_ACCENTS = ["#c78fb2", "#b494d6", "#d6a1c2", "#a98fce"] as const;
+
+/** 每棵树：随机朝向 / 轻微倾斜 / 非均匀尺度 / 叶色（少数树作为粉紫点缀）。 */
 const TREE_PLACEMENTS: FoliagePoint[] = TREE_PROPS.map((prop, index) => {
   const random = createRng(5209 + index * 977);
   const scale = (prop.scale ?? 1) * (0.92 + random() * 0.2);
+  // 每 5 棵里有一棵是粉/紫叶，形成克制的梦幻点缀，不破坏整体自然基调
+  const accent = index % 5 === 1;
+  const palette = accent ? TREE_LEAF_ACCENTS : TREE_LEAF_GREENS;
+  const tint = new THREE.Color(palette[Math.floor(random() * palette.length)]!);
+  tint.multiplyScalar(0.9 + random() * 0.22);
   return {
     x: prop.position.x,
     y: prop.position.y,
@@ -1451,11 +1489,7 @@ const TREE_PLACEMENTS: FoliagePoint[] = TREE_PROPS.map((prop, index) => {
     leanX: (random() - 0.5) * 0.06,
     leanZ: (random() - 0.5) * 0.06,
     shadow: 3.6 + random() * 1.2,
-    tint: new THREE.Color(
-      0.86 + random() * 0.2,
-      0.93 + random() * 0.14,
-      0.8 + random() * 0.18,
-    ),
+    tint,
   };
 });
 
@@ -1494,7 +1528,7 @@ const FOREST_PLACEMENTS: FoliagePoint[] = (() => {
     const radius = inner ? 56 + random() * 18 : 76 + random() * 108;
     const depth = (radius - 56) / 128;
     const scale = (inner ? 0.78 : 0.95) + random() * 0.45 + depth * 0.62;
-    const shade = 0.86 + random() * 0.24;
+    const shade = 0.9 + random() * 0.24;
     points.push({
       x: Math.cos(angle) * radius,
       y: 0,
@@ -1506,7 +1540,8 @@ const FOREST_PLACEMENTS: FoliagePoint[] = (() => {
       leanX: (random() - 0.5) * 0.03,
       leanZ: (random() - 0.5) * 0.03,
       shadow: 0,
-      tint: new THREE.Color(0.74 * shade, 0.86 * shade, 0.66 * shade),
+      // 贴图本身已有明暗，实例色只做轻微冷暖变化，避免二次相乘变脏
+      tint: new THREE.Color(shade * 0.96, shade, shade * 0.9),
     });
   }
   return points;
@@ -1537,21 +1572,21 @@ function GrassField() {
   const texture = useMemo(() => grassAtlasTexture(), []);
   const geometryA = useMemo(() => buildGrassClump([0, 1, 2], 17, 1), []);
   const geometryB = useMemo(() => buildGrassClump([3, 2, 1], 29, 1), []);
-  const tallGeometry = useMemo(() => buildGrassClump([1, 3], 41, 1.45), []);
-  const carpetGeometry = useMemo(() => buildGrassCarpet(53, 1), []);
+  const tallGeometry = useMemo(() => buildGrassClump([1, 3], 41, 1.25), []);
+  const carpetGeometry = useMemo(() => buildGrassCarpet(53), []);
   const material = useMemo(
     () =>
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.24,
+            alphaTest: 0.3,
             sway: 0.2,
             flutter: 0.4,
-            normalUp: 0.8,
-            translucency: 0.34,
+            normalUp: 0.4,
+            translucency: 0.16,
             roughness: 1,
-            fadeNear: 26,
-            fadeFar: 42,
+            fadeNear: 30,
+            fadeFar: 46,
           })
         : null,
     [texture],
@@ -1561,34 +1596,34 @@ function GrassField() {
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.24,
-            sway: 0.26,
-            flutter: 0.36,
-            normalUp: 0.8,
-            translucency: 0.38,
+            alphaTest: 0.3,
+            sway: 0.22,
+            flutter: 0.34,
+            normalUp: 0.45,
+            translucency: 0.18,
             roughness: 1,
-            fadeNear: 24,
-            fadeFar: 38,
+            fadeNear: 28,
+            fadeFar: 42,
           })
         : null,
     [texture],
   );
-  // 中远距离粗草层：只在 20m 外出现，用更少的实例补满视野，避免远处草地变稀
+  // 中远距离粗草层：与近景同款卡片，只在 16m 外淡入，接缝处轮廓一致
   const carpetMaterial = useMemo(
     () =>
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.22,
-            sway: 0.24,
+            alphaTest: 0.3,
+            sway: 0.22,
             flutter: 0.3,
-            normalUp: 0.85,
-            translucency: 0.3,
+            normalUp: 0.5,
+            translucency: 0.2,
             roughness: 1,
             fadeInNear: 18,
-            fadeInFar: 30,
-            fadeFar: 90,
-            fadeNear: 62,
+            fadeInFar: 32,
+            fadeFar: 88,
+            fadeNear: 64,
           })
         : null,
     [texture],
@@ -1599,47 +1634,47 @@ function GrassField() {
       texture
         ? createFoliageMaterial({
             map: texture,
-            alphaTest: 0.22,
-            sway: 0.24,
+            alphaTest: 0.3,
+            sway: 0.22,
             flutter: 0.3,
-            normalUp: 0.85,
-            translucency: 0.3,
+            normalUp: 0.5,
+            translucency: 0.2,
             roughness: 1,
-            fadeFar: 130,
-            fadeNear: 96,
+            fadeFar: 120,
+            fadeNear: 92,
           })
         : null,
     [texture],
   );
   const points = useMemo(
     () =>
-      scatterClusters(101, 1500, 8, 18, {
+      scatterClusters(101, 1800, 10, 20, {
         plaza: true,
         road: true,
         scaleMin: 0.82,
-        scaleMax: 1.35,
+        scaleMax: 1.3,
         tint: grassTint,
       }),
     [],
   );
   const tallPoints = useMemo(
     () =>
-      scatterClusters(137, 140, 5, 11, {
+      scatterClusters(137, 160, 5, 11, {
         plaza: true,
         road: true,
-        scaleMin: 0.95,
-        scaleMax: 1.25,
+        scaleMin: 0.9,
+        scaleMax: 1.2,
         tint: grassTint,
       }),
     [],
   );
   const carpetPoints = useMemo(
     () =>
-      scatterClusters(167, 300, 3, 7, {
+      scatterClusters(167, 460, 3, 7, {
         plaza: true,
         road: true,
-        scaleMin: 0.9,
-        scaleMax: 1.35,
+        scaleMin: 0.88,
+        scaleMax: 1.25,
         tint: grassTint,
       }),
     [],
@@ -1919,12 +1954,12 @@ function TreeGrove() {
     if (!leafTexture) return null;
     const leaves = createFoliageMaterial({
       map: leafTexture,
-      alphaTest: 0.38,
+      alphaTest: 0.32,
       sway: 0.2,
       flutter: 0.4,
-      normalUp: 0.55,
-      translucency: 0.55,
-      roughness: 0.92,
+      normalUp: 0.5,
+      translucency: 0.42,
+      roughness: 0.94,
     });
     const trunk = createFoliageMaterial({
       map: bark,
@@ -1937,7 +1972,7 @@ function TreeGrove() {
     });
     const depth = new THREE.MeshDepthMaterial({
       map: leafTexture,
-      alphaTest: 0.38,
+      alphaTest: 0.32,
       side: THREE.DoubleSide,
       depthPacking: THREE.RGBADepthPacking,
     });
@@ -1989,14 +2024,14 @@ function ShrubField() {
       leafTexture
         ? createFoliageMaterial({
             map: leafTexture,
-            alphaTest: 0.35,
+            alphaTest: 0.32,
             sway: 0.12,
             flutter: 0.45,
-            normalUp: 0.65,
-            translucency: 0.38,
+            normalUp: 0.6,
+            translucency: 0.3,
             roughness: 0.95,
-            fadeNear: 32,
-            fadeFar: 48,
+            fadeNear: 30,
+            fadeFar: 46,
           })
         : null,
     [leafTexture],

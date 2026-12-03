@@ -1240,51 +1240,78 @@ const SKY_FRAGMENT = /* glsl */ `
     return value;
   }
 
+  // 域扭曲后的云密度：两次低频噪声把团块推成卷曲状，比纯 FBM 更像真实云
+  float cloudDensity(vec2 p, int octaves, bool warp) {
+    vec2 w = vec2(0.0);
+    if (warp) {
+      w = vec2(
+        fbm(p * 0.55 + vec2(3.1, 1.3), 2),
+        fbm(p * 0.55 + vec2(8.7, 4.9), 2)
+      ) - 0.5;
+    }
+    return fbm(p + w * 1.7, octaves);
+  }
+
   void main() {
     vec3 dir = normalize(vWorldPosition - cameraPosition);
     vec3 sunDir = normalize(uSunDir);
     float sunDot = max(dot(dir, sunDir), 0.0);
     float up = clamp(dir.y, 0.0, 1.0);
 
-    // 地平线暖奶油 → 天顶柔和蓝，叠加太阳前向散射
-    vec3 sky = mix(uHorizon, uTop, pow(up, 0.55));
-    sky += uSunColor * pow(sunDot, 6.0) * 0.22;
-    sky += uSunColor * pow(sunDot, 420.0) * 1.6;
+    // 天空：天顶深蓝 → 地平线暖奶油，加一层贴地的柔光带抹平天地接缝
+    vec3 sky = mix(uHorizon, uTop, pow(up, 0.62));
+    sky = mix(sky, uHorizon * 0.99, exp(-up * 6.5) * 0.5);
+    sky += uSunColor * pow(sunDot, 8.0) * 0.18;
+    sky += uSunColor * pow(sunDot, 900.0) * 1.25;
 
-    // 程序化云层：与 y=95 高空平面求交，域扭曲制造体积感
-    float alpha = 0.0;
-    vec3 cloudColor = vec3(0.0);
-    if (dir.y > 0.01) {
-      float t = (95.0 - cameraPosition.y) / max(dir.y, 0.02);
+    int octaves = uCloudQuality < 0.5 ? 2 : (uCloudQuality < 1.5 ? 3 : 4);
+    bool warp = uCloudQuality >= 0.5;
+    float silver = pow(sunDot, 3.0);
+    vec3 cloudShadow = mix(uHorizon * 0.78, vec3(0.52, 0.58, 0.72), 0.5);
+    vec3 cloudLit = mix(vec3(1.0, 0.99, 0.95), uSunColor, 0.32);
+
+    vec3 color = sky;
+
+    // ---- 高空云层：与 y=110 的平面求交，缓慢漂移 ----
+    if (dir.y > 0.008) {
+      float t = (110.0 - cameraPosition.y) / max(dir.y, 0.02);
       vec2 p = cameraPosition.xz + dir.xz * t;
-      vec2 wind = vec2(uTime * 0.0045, uTime * 0.0018);
-      // 0.02：约 50m 的云团尺度，15-30° 视野里能看到 2-4 个完整云团
-      vec2 q = p * 0.02 + wind;
-      int octaves = uCloudQuality < 0.5 ? 2 : (uCloudQuality < 1.5 ? 3 : 4);
-      vec2 warp = vec2(0.0);
-      if (uCloudQuality >= 0.5) {
-        warp = vec2(
-          fbm(q * 0.5 + vec2(3.1, 1.3), 2),
-          fbm(q * 0.5 + vec2(8.7, 4.9), 2)
-        ) - 0.5;
-      }
-      float density = fbm(q + warp * 1.6, octaves);
-      float mask = smoothstep(uCloudCover, uCloudCover + 0.18, density);
-      float horizonFade = smoothstep(0.02, 0.16, dir.y);
-      alpha = mask * horizonFade * 0.96;
-
-      float silver = pow(sunDot, 3.0);
-      // 更深的云影 + 暖白云顶，拉开与天空的明暗/色相对比
-      vec3 shadow = vec3(0.5, 0.55, 0.7);
-      vec3 lit = vec3(1.0, 0.97, 0.9);
-      cloudColor = mix(shadow, lit, clamp(silver + density * 0.55, 0.0, 1.0));
-      cloudColor += uSunColor * silver * 0.4;
+      vec2 wind = vec2(uTime * 0.010, uTime * 0.004);
+      float density = cloudDensity(p * 0.019 + wind, octaves, warp);
+      float mask = smoothstep(uCloudCover, uCloudCover + 0.16, density);
+      float horizonFade = smoothstep(0.01, 0.14, dir.y);
+      float alpha = mask * horizonFade * 0.94;
+      vec3 cloudColor = mix(
+        cloudShadow,
+        cloudLit,
+        clamp(silver + density * 0.5, 0.0, 1.0)
+      );
+      // 云底压暗、边缘受光，拉开体积感
+      cloudColor = mix(cloudColor, cloudShadow * 0.92, smoothstep(0.5, 0.95, density) * 0.35);
+      cloudColor += uSunColor * silver * (1.0 - density) * 0.55;
+      color = mix(color, cloudColor, alpha);
     }
 
-    vec3 color = mix(sky, cloudColor, alpha);
-    // 地平线暖雾带：压住天空与地面的接缝，整体更温馨
-    color = mix(uHorizon * 1.02, color, smoothstep(-0.02, 0.16, dir.y));
+    // ---- 低空碎云：更快的漂移、只在低仰角出现，贴着地平线飘过 ----
+    if (uCloudQuality >= 0.5 && dir.y > 0.015) {
+      float t2 = (52.0 - cameraPosition.y) / max(dir.y, 0.04);
+      vec2 p2 = cameraPosition.xz + dir.xz * t2;
+      vec2 wind2 = vec2(uTime * 0.026, uTime * 0.012);
+      float d2 = cloudDensity(p2 * 0.052 + wind2, 3, true);
+      float m2 = smoothstep(uCloudCover + 0.05, uCloudCover + 0.3, d2);
+      // 只保留地平线上方一小段，接近天顶处淡出，避免「糊上一层」
+      m2 *= smoothstep(0.015, 0.12, dir.y) * (1.0 - smoothstep(0.22, 0.46, dir.y));
+      vec3 c2 = mix(cloudShadow * 1.04, cloudLit, clamp(silver + d2 * 0.4, 0.0, 1.0));
+      color = mix(color, c2, m2 * 0.42);
+    }
+
+    // 地平线雾带：与 fog 颜色一致，天地衔接不再有硬边
+    color = mix(uHorizon, color, smoothstep(-0.03, 0.11, dir.y));
     gl_FragColor = vec4(color, 1.0);
+    // 天空也走与场景一致的 tone mapping + 输出色彩空间，
+    // 否则手写 shader 会偏暗偏灰，和雾/地面永远对不上（廉价感的根源之一）
+    #include <tonemapping_fragment>
+    #include <colorspace_fragment>
   }
 `;
 
@@ -1315,6 +1342,8 @@ function Atmosphere({
   const hemiRef = useRef<THREE.HemisphereLight>(null);
   const ambientRef = useRef<THREE.AmbientLight>(null);
   const skyRef = useRef<THREE.ShaderMaterial>(null);
+  /** 天空穹顶：每帧跟随相机，避免玩家移动到边界时穹顶被裁剪出现硬边 */
+  const skyMeshRef = useRef<THREE.Mesh>(null);
   const rainRef = useRef<THREE.Points>(null);
   const camera = useThree((state) => state.camera);
   const scene = useThree((state) => state.scene);
@@ -1410,6 +1439,9 @@ function Atmosphere({
         .normalize();
       uniforms.uTime!.value = performance.now() / 1000;
     }
+    if (skyMeshRef.current) {
+      skyMeshRef.current.position.copy(camera.position);
+    }
 
     if (scene.fog instanceof THREE.Fog) {
       scene.fog.color.copy(horizon);
@@ -1457,9 +1489,9 @@ function Atmosphere({
         shadow-bias={-0.0002}
         shadow-normalBias={0.03}
       />
-      {/* 天空穹顶：渐变 + 太阳光斑，不参与雾 */}
-      <mesh renderOrder={-2} frustumCulled={false}>
-        <sphereGeometry args={[210, 24, 16]} />
+      {/* 天空穹顶：跟随相机的渐变 + 双层程序化云，不参与雾 */}
+      <mesh ref={skyMeshRef} renderOrder={-2} frustumCulled={false}>
+        <sphereGeometry args={[190, 24, 16]} />
         <shaderMaterial
           ref={skyRef}
           uniforms={skyUniforms}
